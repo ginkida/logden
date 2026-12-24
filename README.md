@@ -93,6 +93,12 @@ Content-Encoding: gzip            (optional)
   than `RETENTION` is discarded the same way and counted in
   `logden_logs_restamped_total{reason}`.
 - Response: `204 No Content` (returned after the event enters the buffer, not after the insert).
+- **Delivery guarantees:** the accepted buffer is in memory, so an abrupt gateway
+  crash can lose events that have not yet been inserted or spooled. Failed inserts
+  are retried and then spooled when disk space is available. The gateway checks
+  the complete ClickHouse response before counting an insert or removing a spool
+  file. If ClickHouse commits an insert but its acknowledgement is lost, retrying
+  may create duplicates; delivery is not exactly-once.
 - **Error bodies are JSON:** every non-`204` answer from `/logs` is `{"error":"<reason>"}`
   with `Content-Type: application/json; charset=utf-8`. The reason is a closed vocabulary,
   so a sender can tell an invalid project name from an oversized body without access to
@@ -205,6 +211,8 @@ deliberately set `GATEWAY_BIND=0.0.0.0`. ClickHouse is not published externally 
 
 Ready-made modules with batching — `clients/` (Go package, Python, Node), documented
 together in [clients/README.md](clients/README.md).
+The Go client includes a `log/slog` handler with structured attributes and groups.
+The Python client includes a standard `logging.Handler` with formatter and exception support.
 **bash** — `examples/curl.sh`. **Laravel** — `examples/LoggerGatewayHandler.php`.
 
 Clients are deliberately thin: they **do not retry and do not spool**; if the gateway is
@@ -251,7 +259,7 @@ requests.post(f"{os.environ['LOG_GATEWAY_URL']}/logs",
 | `MAX_RETRIES`        | `3`                      | insert retries before spooling                  |
 | `SPOOL_DIR`          | (empty)                  | disk spool directory; empty = disabled          |
 | `SPOOL_MAX_BYTES`    | `268435456`              | byte cap on the spool dir, `.bad` included (0 = off) |
-| `REPLAY_INTERVAL`    | `30s`                    | spool replay interval                           |
+| `REPLAY_INTERVAL`    | `30s`                    | interval between spool sweeps; first sweep runs at startup |
 | `RATE_LIMIT_RPS`     | `0`                      | request rate limit per second (0 = off)          |
 | `RATE_BURST`         | `0` (=`RATE_LIMIT_RPS`)  | token bucket burst size                          |
 | `TRUSTED_PROXIES`    | (empty)                  | CIDR of trusted proxies for `X-Forwarded-For`   |
@@ -263,18 +271,27 @@ requests.post(f"{os.environ['LOG_GATEWAY_URL']}/logs",
 | `MAX_BATCH_EVENTS`   | `1000`                   | maximum events per request                      |
 | `SPOOL_MAX_FILES`    | `1000`                   | cap on the number of batches in the spool        |
 | `RETENTION`          | `720h`                   | discard client timestamps older than (≈ TTL)    |
-| `CLICKHOUSE_DB` / `_TABLE` | `logs` / `logs`    | database/table name                             |
+| `CLICKHOUSE_DB` / `_TABLE` | `logs` / `logs`    | separate names, each matching `[A-Za-z_][A-Za-z0-9_]*`; no SQL quotes |
 
 The source of truth for config is `loadConfig` in `gateway/main.go`.
+`CLICKHOUSE_URL` must be the final endpoint: inserts and readiness probes connect
+directly, ignore HTTP proxy environment variables, and reject redirects. If the
+endpoint requires HTTPS, configure its HTTPS URL explicitly.
 Secrets can be supplied via file: `LOG_TOKEN_FILE`, `CLICKHOUSE_PASSWORD_FILE`,
 `METRICS_TOKEN_FILE` (the file wins over the plain variable, and is trimmed).
+An explicitly configured secret file must be readable and non-empty; otherwise
+startup fails, without falling back to the plain variable.
 `LOG_TOKEN` is split on commas and newlines only — a token may contain spaces.
 
 Two things worth knowing before you tune anything:
 
-- **A value that does not parse is silently ignored** and the default is used
-  instead — a typo in a duration or a number will not stop the gateway, it will just
-  not take effect. Check `/version` and the startup log line rather than assuming.
+- **Malformed settings fail startup (exit 2).** Errors name the variables to fix
+  without echoing their values, except `TRUSTED_PROXIES`, whose bad entry is quoted.
+  `LISTEN_ADDR` is only checked for being set: `8080` without the colon passes
+  `-check-config` and then fails to listen. Numbers and durations must parse, rate limits must
+  be finite and non-negative, and `LOG_LEVEL` must be `debug`, `info`, `warn`
+  (`warning` also works), or `error`. Unset or empty ordinary variables still use
+  their defaults. Multiple parse errors are reported together.
 - **The byte caps are validated against each other at startup**, and a violation is a
   refusal to start (exit 2), not a warning: a non-zero `BUFFER_MAX_BYTES` must be
   `>= 2 × MAX_BODY_BYTES` (a serialized row is larger than the raw body it came from)
@@ -283,6 +300,35 @@ Two things worth knowing before you tune anything:
   three together, along with `mem_limit`/`GOMEMLIMIT`. `MAX_BATCH_EVENTS > BUFFER_SIZE`
   is only a startup *warning*, but it means a full-size client batch can never be
   accepted, not even on an idle gateway.
+
+Validate configuration before restarting the gateway:
+
+> **Never run this with a 0.4.0 or older image or binary.** Those releases ignore
+> the flag and start a second gateway on the live spool, which can duplicate or
+> lose spooled batches. Build the new version first, as below; a prebuilt
+> `GATEWAY_IMAGE` works only if its release is newer than 0.4.0. If the command
+> does not exit at once, stop it.
+
+```bash
+# Compose, GATEWAY_IMAGE unset: build from the checkout; no dependency is started.
+docker compose build gateway && docker compose run --rm --no-deps gateway -check-config
+# Compose, GATEWAY_IMAGE set to a release newer than 0.4.0:
+docker compose pull gateway && docker compose run --rm --no-deps gateway -check-config
+# Bare metal: with the intended gateway environment already exported:
+make build && ./gateway/logden -check-config
+```
+
+Do not build while `GATEWAY_IMAGE` is set: that moves the release tag to your local
+build, and the next `up -d` runs it. `docker compose pull gateway` undoes this.
+
+On bare metal, secret files are read as the user running the command. A pass as root
+does not prove that the systemd unit, which uses `DynamicUser=yes`, can read them.
+
+Success prints `configuration valid` and exits 0; invalid settings exit 2.
+This checks environment values and configured secret files. It does not start
+the HTTP server, create or replay the spool, or connect to ClickHouse. Use
+`/readyz` and an end-to-end insert to verify the running deployment. `-help`
+lists command options; unknown options and conflicting modes fail with exit 2.
 
 ## Analysis
 
@@ -298,6 +344,7 @@ read-only `reader` user. Full-text search — via `hasToken(message, …)`
 `logden_clickhouse_insert_failed_total`, `logden_clickhouse_insert_retries_total`,
 `logden_clickhouse_reachable`, `logden_spool_files`, `logden_spool_bytes`,
 `logden_spool_capacity_bytes`, `logden_spool_quarantined_total`,
+`logden_spool_oldest_timestamp_seconds`,
 `logden_buffer_events`, `logden_buffer_capacity`, `logden_buffer_bytes`,
 `logden_buffer_capacity_bytes`, `logden_inflight_body_bytes`,
 `logden_inflight_body_capacity_bytes`, `logden_process_start_time_seconds`,
@@ -314,6 +361,15 @@ Past the cap a new project counts under `project="<overflow>"` — the charset
 inside the bucket — and `logden_project_labels_tracked` vs
 `logden_project_labels_capacity` shows when that is happening.
 ClickHouse has its built-in prometheus endpoint enabled on `:9363` (not published externally).
+`logden_spool_oldest_timestamp_seconds` is the modification time of the oldest
+pending `.ndjson` file, or 0 when none remain. Compute its age with `time()` in
+Prometheus; it measures time on disk, not the timestamp of the original log event.
+Quarantined and temporary files do not affect it. `LogdenSpoolTooOld` warns when
+that age exceeds 15 minutes for 5 minutes, including for a single pending batch.
+Replay streams regular spool files with bounded I/O buffers, including files
+restored from another instance. Do not modify files while they are being replayed;
+stop the gateway before restoring its spool. Symlinks and non-regular entries are
+skipped and logged for operator inspection.
 Ready-made alert rules — `deploy/alerts.yml` (gateway target down, drops, insert failures,
 shed traffic, CH unavailability, spool growth by files and bytes, buffer fill by events and
 by bytes, insert latency, restart loop, ClickHouse memory and free disk, a per-project dead
@@ -366,13 +422,38 @@ The worst-case **ceilings** sum above 1 GB — the stack fits a 1 GB box on
 
 The gateway responds `204` after enqueuing into the buffer, then writes to ClickHouse in a batch with
 acknowledgment (`wait_for_async_insert=1`) and retries. When ClickHouse is unavailable, the batch
-goes to the disk spool and is replayed after recovery —
-logs are not lost on a brief outage/database restart. The disk spool is enabled via
-`SPOOL_DIR` (set by default in Docker); without it, durability during an outage/shutdown
-is not guaranteed. Every way a log can still be lost is counted — watch
+goes to the disk spool and is replayed after recovery, provided the spool has room
+and can be written. The disk spool is enabled via `SPOOL_DIR` (set by default in
+Docker); without it, failed batches are dropped. An abrupt gateway crash can lose
+events still in memory, and a lost insert acknowledgement can cause duplicates on
+retry. Watch
 `logden_logs_dropped_total` (buffer or spool full, and batches ClickHouse rejected into
 `.bad` quarantine) and `logden_logs_rejected_total` (bad token, invalid event, rate limit,
-admission control): clients never retry, so a rejected request is a lost event too.
+admission control). These counters describe failures observed by the running
+gateway; they cannot count data lost in a process crash or requests that never
+reach it. Clients do not retry and report their own send failures through their
+error sinks.
+
+## Development
+
+Building the gateway requires Go 1.26.12 or newer (an older Go 1.21+ toolchain
+downloads it automatically); the Go client requires Go 1.25. Client suites also need Node.js
+and Python 3; the PHP example checks need PHP 8.1 or newer. Tests use local HTTP
+stubs or framework doubles and need no running ClickHouse or Laravel installation.
+
+```bash
+make test-all       # gateway, clients and operational scripts; Go tests use -race
+make test-clients   # only the client suites
+make test-ops       # backup/smoke scripts with fake Docker/curl; no live data is touched
+make test-php       # PHP example with framework doubles; no Composer needed
+make test           # only the gateway
+make lint           # gateway go vet + pinned staticcheck (downloads the analyzer)
+```
+
+Select a specific runtime when needed, for example
+`make test-python-client PYTHON=/path/to/venv/bin/python`. The Node executable is
+overridable with `NODE`. Integration tests and the opt-in memory probe are separate;
+see [AGENTS.md](AGENTS.md) for their commands.
 
 ## License
 

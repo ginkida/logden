@@ -2,7 +2,37 @@
 
 Operating logden on a single ~1 GB box. Commands for the docker stack (from the repo root).
 
+## Check configuration before a restart
+
+**Never run this with an image of 0.4.0 or older.** Those releases ignore the flag
+and start a second gateway on the live spool, which can duplicate or lose spooled
+batches. If the command does not exit at once, stop it.
+
+After editing `.env`, build and validate the candidate gateway image with:
+
+```bash
+docker compose build gateway && docker compose run --rm --no-deps gateway -check-config
+```
+
+With a prebuilt image newer than 0.4.0, set `GATEWAY_IMAGE` and replace the build
+with `docker compose pull gateway`. Never build while `GATEWAY_IMAGE` is set: the
+release tag would then point to your local build.
+
+Expect `configuration valid` and exit 0. Exit 2 names invalid settings or unusable
+secret files; fix those before restarting. This command does not start dependencies,
+publish service ports, or touch the spool. It validates the configuration only:
+ClickHouse availability and write permissions still require the deployment checks
+in AGENTS.md.
+
 ## ClickHouse unreachable / crashed
+
+`LogdenSpoolTooOld` can also fire for a small queue: the oldest pending spool file
+has waited more than 15 minutes for at least 5 minutes. Inspect gateway logs for
+`spool replay failed` and `spool file unreadable`, then check ClickHouse availability,
+writer permissions and spool file permissions. A passing `/readyz` proves a SELECT
+works; it does not prove INSERT permissions. The age comes from file modification
+time, survives gateway restarts, and resets as files are delivered or quarantined.
+Restoring files with changed modification times changes this estimate.
 
 **Symptom:** `/readyz` returns 503; `logden_clickhouse_insert_failed_total`
 and `logden_spool_files` climb in the metrics; `insert failed after retries` in the gateway logs.
@@ -17,7 +47,8 @@ If OOM kills recur, add swap as a safety margin (snippet in README, "RAM budget"
 or move to a 2 GB box — the worst-case ceilings don't fit 1 GB without swap.
 Data in the `ch-data` volume survives the restart. Logs accumulated during the outage sit in the
 spool (`gw-spool` volume) and **are replayed automatically** once it recovers (replay every
-`REPLAY_INTERVAL`). Loss shows up in `logden_logs_dropped_total` (buffer or spool full, or a
+`REPLAY_INTERVAL`, with an immediate sweep when the gateway starts). Loss shows up
+in `logden_logs_dropped_total` (buffer or spool full, or a
 batch quarantined as `.bad`) and in `logden_logs_rejected_total` (rate limit, admission
 control, bad token, invalid event) — clients do not retry, so both count.
 
@@ -134,8 +165,24 @@ curl -s localhost:8080/metrics | grep -E 'logden_(logs|spool|clickhouse)'
 
 ## Backup / restore
 
+`RETAIN_DAYS` and `MIN_FREE_BYTES` must be non-negative decimal integers without
+leading zeroes (at most 18 digits). Invalid settings fail before rotation.
+Malformed disk-space or table-size responses also abort the backup rather than
+being interpreted as usable capacity. A nonzero exit means no successful backup
+was confirmed; monitor the cron job's exit status.
+
+Expired copies are removed only after a new backup succeeds. Capacity checks
+therefore include the existing archives: if space is insufficient, the job keeps
+them and exits 1. It cannot recover from this by itself: every later run is skipped
+too, until you free space (see "Backups are skipped" below). Lowering `RETAIN_DAYS`
+alone will not free space before that check. A rotation failure after a successful
+backup emits a warning; the backup job still exits 0.
+
+Size the volume for about `RETAIN_DAYS + 3` table sizes plus `MIN_FREE_BYTES`: the
+table, the retained archives, and a new one written before the oldest is removed.
+
 ```bash
-./deploy/backup.sh                       # rotate (RETAIN_DAYS=7), check free space, then BACKUP
+./deploy/backup.sh                       # check free space, BACKUP, then rotate (RETAIN_DAYS=7)
 # It refuses to run when free space < table size + MIN_FREE_BYTES (2 GB): a full
 # disk stops ClickHouse accepting inserts, which costs more than a missed backup.
 RETAIN_DAYS=14 MIN_FREE_BYTES=$((5*1024*1024*1024)) ./deploy/backup.sh   # e.g. on a bigger disk
@@ -151,6 +198,25 @@ RESTORE/EXCHANGE need admin rights: run them as `default` (as above —
 `docker compose exec` enters from inside the container over loopback); `reader`/`writer`
 won't do. For DR, copy backups to another host (see the comment in
 `deploy/backup.sh`).
+
+### Backups are skipped
+
+`SKIPPED` in the backup log means there is no room for one more copy. Remove the
+oldest archives by name, after making sure that a newer one is usable:
+
+```bash
+docker compose exec clickhouse ls -lh /var/lib/clickhouse/backups
+# Prove that a newer archive restores. This needs one more table size of free
+# space; without it, copy the archive to another host before deleting anything.
+docker compose exec clickhouse clickhouse-client -q \
+  "RESTORE TABLE logs.logs AS logs.logs_verify FROM Disk('backups','logs-YYYYMMDD-HHMMSS.zip')"
+docker compose exec clickhouse clickhouse-client -q "SELECT count(), max(timestamp) FROM logs.logs_verify"
+docker compose exec clickhouse clickhouse-client -q "DROP TABLE logs.logs_verify"
+# Then delete one old archive, by its exact name:
+docker compose exec clickhouse rm /var/lib/clickhouse/backups/logs-YYYYMMDD-HHMMSS.zip
+```
+
+Then lower `RETAIN_DAYS` or enlarge the disk, or the job will stop again.
 
 ## Spool: `.bad` quarantine
 
@@ -187,8 +253,10 @@ toward `SPOOL_MAX_BYTES` until removed, squeezing out fresh batches.
   flush interval) and unwind a merge that can cover
   `max_bytes_to_merge_at_max_space_in_pool` = 1 GiB on one vCPU. Docker's default 10 s
   SIGKILLs through all of that.
-- **Stateless gateway:** scales horizontally behind an L4/L7 load balancer (one shared token);
-  each instance has its own spool — no data is lost.
+- **Multiple gateways:** run behind an L4/L7 load balancer with shared tokens.
+  Each instance needs its own persistent spool volume. Drain an instance before
+  removing it, and retain its volume until pending batches are delivered. Abrupt
+  termination can still lose its in-memory buffer.
 - **Bottleneck** is write throughput: grow `BATCH_SIZE`/`async_insert_max_data_size`.
 - **>tens of millions of rows/day** — beyond the "lightweight" single-node design;
   you'll need a ClickHouse cluster/sharding (out of scope).

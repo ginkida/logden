@@ -4,6 +4,119 @@ Format — [Keep a Changelog](https://keepachangelog.com/), versioning — [SemV
 
 ## [Unreleased]
 
+### Added
+- Python `LogdenHandler` integrates standard `logging` with client batching and
+  limits, preserving record time, formatted messages, exceptions and extra fields.
+  Delivery/formatting failures use the independent error sink, and closing the
+  handler drains its client. Logging from a signal handler or `__del__` that
+  interrupts the handler on the same thread does not deadlock.
+- Go `NewSlogHandler` integrates `log/slog` with the existing client delivery
+  pipeline, including batching, level filtering, groups, resolved attributes and
+  original record timestamps. Its independent default stderr sink avoids feedback
+  through `slog.SetDefault`; direct-mode failures are reported as well as returned.
+  The adapter is covered by Go's standard `testing/slogtest` handler contract suite.
+- Both logging adapters send a record without a message as `(empty message)`: the
+  gateway discards an event whose message is blank, and its fields would be lost.
+- Integration coverage verifies disk-spool recovery in a fresh gateway instance
+  against real ClickHouse, including row contents and original timestamps.
+  Integration CI now runs with the race detector.
+- `logden_spool_oldest_timestamp_seconds` exposes the oldest pending spool file's
+  modification time. `LogdenSpoolTooOld` warns about prolonged delivery delays
+  even in small queues. Prometheus rule tests cover delay, empty queues and recovery.
+- `make test-all` runs gateway and all three client suites without ClickHouse;
+  `make test-clients` and individual client targets support focused checks.
+  Both Go suites use the race detector; Node and Python executables can be
+  selected through `NODE` and `PYTHON`.
+  CI also runs the Go client with `-race`, `go vet` and pinned staticcheck.
+- `logden -check-config` validates environment settings and secret files without
+  starting services or touching the spool. Success prints `configuration valid`
+  and exits 0; invalid configuration exits 2. `-help` lists available modes.
+  Run it only with the new image or binary: 0.4.0 and older ignore the flag and start a
+  second gateway on the live spool.
+
+### Security
+- Building the gateway now requires Go 1.26.12, and the image is built with it. The
+  Go 1.25 line no longer receives fixes for `net/http`, `crypto/tls` and
+  `crypto/x509` advisories reachable from the gateway, which also turned the
+  `govulncheck` CI step red. The Go client still supports Go 1.25.
+
+### Changed
+- All clients require the gateway's `204` response to confirm acceptance; other
+  2xx responses are errors. Go's default client and the Node client no longer
+  follow redirects, matching Python. Configure the final gateway URL; custom Go
+  HTTP clients retain their supplied redirect policy.
+- `CLICKHOUSE_DB` and `CLICKHOUSE_TABLE` must each match
+  `[A-Za-z_][A-Za-z0-9_]*`. Malformed names and SQL fragments fail configuration
+  validation before the gateway accepts logs. Pass separate unquoted names.
+- An IPv6 address in `CLICKHOUSE_URL` must be in brackets (`http://[::1]:8123`). The
+  bare form `http://::1:8123` used to work and now exits 2, because Go 1.26 parses
+  URLs strictly.
+- Unknown command options, positional arguments and conflicting command modes now
+  exit 2 instead of being ignored and potentially starting the server.
+- Invalid numeric, duration and gateway log-level settings now fail startup
+  with exit code 2 instead of silently using defaults. Parse errors are reported
+  together without echoing values. Empty ordinary variables keep their defaults.
+- Explicitly configured `*_FILE` secrets must be readable and non-empty.
+  Startup fails instead of falling back to the plain variable or accidentally
+  exposing `/metrics` when its configured secret file is unusable.
+
+### Fixed
+- Python client: a context value whose `__str__` raises, or a context nested too
+  deeply, costs only that event's `context`. Previously any exception other than
+  `ValueError`/`TypeError` discarded the whole chunk of up to 1000 events.
+- Node client: a rejection from an async `onError` sink is absorbed instead of
+  becoming an unhandled rejection, which terminates the process by default. A
+  context whose `toJSON` throws a value that cannot be printed no longer costs the
+  whole event.
+- Go client: request bodies no longer escape `<`, `>` and `&` into six bytes each,
+  so events the other clients deliver are no longer dropped as `ErrEventTooLarge`.
+  A panicking `MarshalJSON` in a context costs only that context instead of
+  crashing the process from the background flusher.
+- The Laravel/Monolog example rejects redirects and requires HTTP 204. Delivery
+  failures are reported through PHP `error_log` without re-entering Laravel log
+  channels or leaking exception messages. Framework-double tests run in CI and
+  `make test-php` (also part of `make test-all`, requiring PHP 8.1+).
+- The shell smoke example requires HTTP 204 for every payload, stops on the first
+  failure, and bounds connection and request timeouts. Proxy pages and redirects
+  no longer produce a misleading `sent.` message. Fake-curl tests cover all four
+  payload formats, unexpected statuses and transport failures.
+- Spool replay streams files instead of allocating each complete file in memory.
+  Record counting also uses bounded buffers, ignores blank lines and handles a
+  trailing newline correctly. Shutdown can interrupt the counting pass.
+- Backup rotation runs only after a successful replacement backup, preserving
+  existing archives when capacity checks or BACKUP fail. The new archive is
+  excluded from rotation. **Check your disk before upgrading:** the job now needs
+  room for one more table-size copy than before (about `RETAIN_DAYS + 3` table sizes
+  plus `MIN_FREE_BYTES`). Without it every run is skipped until space is freed; see
+  "Backups are skipped" in RUNBOOK.
+- Backup free-space conversion no longer relies on awk's potentially 32-bit
+  `%d` formatting. Numeric settings are validated before rotation, and malformed
+  size responses abort the backup. Operational tests run with fake Docker in CI
+  and through `make test-ops` / `make test-all`.
+- The idle batch worker releases references to delivered rows, allowing the
+  garbage collector to reclaim the previous batch as soon as it is flushed.
+  Previously the byte metric reached zero while those rows remained in memory.
+- ClickHouse inserts and readiness probes reject HTTP redirects, preventing
+  forwarding of credentials and log bodies or conversion of an INSERT into GET.
+  Readiness now uses the same direct transport policy as inserts, ignoring HTTP
+  proxy environment variables. Configure the final ClickHouse endpoint explicitly.
+- Readiness no longer accepts truncated responses, exception headers, or a valid
+  result prefix followed by a longer error response as proof of availability.
+- Shutdown interrupts retry backoff immediately so failed batches can reach the
+  spool without waiting for another insert attempt. Backoff is capped at 5s.
+- Existing spool batches are replayed immediately after gateway startup; later
+  sweeps still follow `REPLAY_INTERVAL`. The listen address is bound first, so a
+  process that cannot get its port exits without touching the spool.
+- A batch is no longer dropped as "spool full" while a long replay sweep has
+  already freed the space: the directory is rescanned before a cap drops anything.
+- Rate limits reject NaN, infinity and negative burst sizes. Byte-cap validation
+  no longer overflows when doubling an extreme `MAX_BODY_BYTES` value.
+- INSERT acknowledgement now checks the complete ClickHouse response, including
+  exception headers and errors returned with HTTP 200. Truncated or unexpected
+  replies trigger retry/spooling instead of counting delivery and deleting the
+  replay file. Requests also enable `wait_end_of_query=1` while preserving
+  `wait_for_async_insert=1`.
+
 ## [0.4.0] — 2026-08-28
 
 **Upgrading an existing installation.** The shipped files already carry every

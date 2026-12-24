@@ -160,6 +160,7 @@ Metric signals (prefix `logden_`):
 |---|---|---|
 | `logden_logs_dropped_total` > 0 | logs are being **lost** (buffer and spool full, or quarantine) | see RUNBOOK |
 | `logden_spool_files` growing | ClickHouse is down; gateway spools to disk and will replay automatically | usually self-heals |
+| `logden_spool_oldest_timestamp_seconds` > 0 and more than 15 min old | even a small queue has delayed delivery | check replay errors and writer/file permissions in RUNBOOK |
 | `logden_clickhouse_reachable` = 0 | ClickHouse unreachable | `docker compose logs clickhouse` |
 | `logden_spool_quarantined_total` > 0 | ClickHouse rejected spooled batches (schema mismatch); files kept as `*.ndjson.bad` | RUNBOOK “Spool: .bad quarantine” |
 | `logden_logs_rejected_total{reason}` rising | requests refused before buffering — the reason label says which (see the table above) | fix the sender, or raise the cap it hit |
@@ -194,17 +195,20 @@ defaults: `loadConfig` in `gateway/main.go`.
 ## Develop in this repository
 
 Three independent Go modules (no go.work): `gateway/`, `clients/go/`,
-`tools/loadtest/`. Go ≥ 1.25. Run Go commands from the module directory.
+`tools/loadtest/`. Go ≥ 1.26.12 for the gateway, ≥ 1.25 for the other two. Run Go
+commands from the module directory.
 
 ```bash
 make test          # unit tests with -race; no ClickHouse needed (stubbed via httptest)
+make test-all      # gateway, clients, scripts and PHP example; needs Go, Node, Python, PHP 8.1+
+make test-clients  # all client suites only; Go client uses -race
 make lint          # go vet + staticcheck (staticcheck is fetched from the network)
 make build         # static gateway binary → gateway/logden
 cd gateway && go test -race -run TestInsertPipeline .   # single test
 # integration tests (need a real ClickHouse; silently SKIPPED without CLICKHOUSE_URL):
 cd gateway && CLICKHOUSE_URL=http://localhost:8123 CLICKHOUSE_USER=default \
   CLICKHOUSE_PASSWORD=ci go test -tags=integration ./...
-# client suites — separate modules/runners, none of them in `make test`:
+# client suites — also available together through `make test-clients`:
 cd clients/go && go test ./...
 node --test 'clients/node/**/*.test.mjs'
 cd clients/python && python3 -m unittest
