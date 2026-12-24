@@ -119,7 +119,7 @@ services:
     # Secrets reach both containers as plain environment variables, and that is a
     # decision rather than an oversight. compose `secrets:` would work — the
     # gateway already reads LOG_TOKEN_FILE / CLICKHOUSE_PASSWORD_FILE /
-    # METRICS_TOKEN_FILE (readSecret in gateway/util.go) and
+    # METRICS_TOKEN_FILE (configEnv.secret in gateway/config_env.go) and
     # docker/initdb/20-users.sh reads CH_*_PASSWORD_FILE, so the opt-in exists end
     # to end — but on the single-VPS deployment this stack targets it relocates
     # the secret instead of protecting it: reading `docker inspect` needs the

@@ -11,6 +11,7 @@ package main
 import (
 	"context"
 	"errors"
+	"flag"
 	"fmt"
 	"io"
 	"log/slog"
@@ -66,8 +67,17 @@ type config struct {
 }
 
 func main() {
+	flags := flag.NewFlagSet("logden", flag.ExitOnError)
+	healthcheck := flags.Bool("healthcheck", false, "probe the running gateway's liveness and exit")
+	checkConfig := flags.Bool("check-config", false, "validate environment configuration and exit without starting services")
+	_ = flags.Parse(os.Args[1:])
+	if flags.NArg() != 0 || (*healthcheck && *checkConfig) {
+		fmt.Fprintln(os.Stderr, "usage error: choose at most one mode and do not pass positional arguments")
+		flags.Usage()
+		os.Exit(2)
+	}
 	// Healthcheck mode for docker (distroless has no shell/curl).
-	if len(os.Args) > 1 && os.Args[1] == "-healthcheck" {
+	if *healthcheck {
 		os.Exit(healthcheckProbe())
 	}
 
@@ -75,6 +85,10 @@ func main() {
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "config error:", err)
 		os.Exit(2)
+	}
+	if *checkConfig {
+		fmt.Fprintln(os.Stdout, "configuration valid")
+		return
 	}
 	slog.SetDefault(slog.New(slog.NewJSONHandler(os.Stderr, &slog.HandlerOptions{Level: cfg.logLevel})))
 	if cfg.metricsToken == "" {
@@ -85,6 +99,16 @@ func main() {
 		// never be enqueued, not even on an idle gateway: every one is a 503.
 		slog.Warn("MAX_BATCH_EVENTS exceeds BUFFER_SIZE — a full-size client batch can never be accepted",
 			"max_batch_events", cfg.maxBatchEvents, "buffer_size", cfg.bufferSize)
+	}
+
+	// Bind before the pipeline starts: it cleans up and replays the spool at once.
+	// If the port turned out to be taken only afterwards, every restart could
+	// re-send the same batch, and a second gateway started by mistake would have
+	// touched the running one's spool.
+	listener, err := net.Listen("tcp", cfg.listenAddr)
+	if err != nil {
+		slog.Error("http server failed", "err", err)
+		os.Exit(1)
 	}
 
 	srv := newServer(cfg)
@@ -98,7 +122,6 @@ func main() {
 	go srv.ready.loop(ctx)
 
 	httpServer := &http.Server{
-		Addr:              cfg.listenAddr,
 		Handler:           srv.mux(),
 		ReadHeaderTimeout: 10 * time.Second,
 		ReadTimeout:       30 * time.Second,
@@ -111,7 +134,7 @@ func main() {
 		slog.Info("logden listening",
 			"addr", cfg.listenAddr, "clickhouse", cfg.chBaseURL, "version", version,
 			"batch_size", cfg.batchSize, "buffer", cfg.bufferSize, "spool", cfg.spoolDir != "")
-		if err := httpServer.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+		if err := httpServer.Serve(listener); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			slog.Error("http server failed", "err", err)
 			os.Exit(1)
 		}
@@ -137,38 +160,42 @@ func main() {
 }
 
 func loadConfig() (config, error) {
+	env := configEnv{}
 	cfg := config{
 		listenAddr:       envOr("LISTEN_ADDR", ":8080"),
 		chBaseURL:        envOr("CLICKHOUSE_URL", "http://127.0.0.1:8123"),
 		chUser:           envOr("CLICKHOUSE_USER", "writer"),
 		chDatabase:       envOr("CLICKHOUSE_DB", "logs"),
 		chTable:          envOr("CLICKHOUSE_TABLE", "logs"),
-		bufferSize:       envInt("BUFFER_SIZE", 2000),
-		bufferMaxBytes:   int64(envInt("BUFFER_MAX_BYTES", 32<<20)),
-		batchSize:        envInt("BATCH_SIZE", 500),
-		flushInterval:    envDur("FLUSH_INTERVAL", time.Second),
-		maxRetries:       envInt("MAX_RETRIES", 3),
+		bufferSize:       env.integer("BUFFER_SIZE", 2000),
+		bufferMaxBytes:   int64(env.integer("BUFFER_MAX_BYTES", 32<<20)),
+		batchSize:        env.integer("BATCH_SIZE", 500),
+		flushInterval:    env.duration("FLUSH_INTERVAL", time.Second),
+		maxRetries:       env.integer("MAX_RETRIES", 3),
 		spoolDir:         os.Getenv("SPOOL_DIR"),
-		spoolMaxFiles:    envInt("SPOOL_MAX_FILES", 1000),
-		spoolMaxBytes:    int64(envInt("SPOOL_MAX_BYTES", 256<<20)),
-		replayInterval:   envDur("REPLAY_INTERVAL", 30*time.Second),
-		rateLimit:        envFloat("RATE_LIMIT_RPS", 0),
-		rateBurst:        envFloat("RATE_BURST", 0),
-		maxBodyBytes:     int64(envInt("MAX_BODY_BYTES", 4<<20)),
-		maxInflightBytes: int64(envInt("MAX_INFLIGHT_BODY_BYTES", 16<<20)),
-		maxMessageBytes:  envInt("MAX_MESSAGE_BYTES", 64<<10),
-		maxContextBytes:  envInt("MAX_CONTEXT_BYTES", 64<<10),
-		maxBatchEvents:   envInt("MAX_BATCH_EVENTS", 1000),
-		retention:        envDur("RETENTION", 30*24*time.Hour),
-		logLevel:         parseLevel(envOr("LOG_LEVEL", "info")),
+		spoolMaxFiles:    env.integer("SPOOL_MAX_FILES", 1000),
+		spoolMaxBytes:    int64(env.integer("SPOOL_MAX_BYTES", 256<<20)),
+		replayInterval:   env.duration("REPLAY_INTERVAL", 30*time.Second),
+		rateLimit:        env.number("RATE_LIMIT_RPS", 0),
+		rateBurst:        env.number("RATE_BURST", 0),
+		maxBodyBytes:     int64(env.integer("MAX_BODY_BYTES", 4<<20)),
+		maxInflightBytes: int64(env.integer("MAX_INFLIGHT_BODY_BYTES", 16<<20)),
+		maxMessageBytes:  env.integer("MAX_MESSAGE_BYTES", 64<<10),
+		maxContextBytes:  env.integer("MAX_CONTEXT_BYTES", 64<<10),
+		maxBatchEvents:   env.integer("MAX_BATCH_EVENTS", 1000),
+		retention:        env.duration("RETENTION", 30*24*time.Hour),
+		logLevel:         env.level(),
 	}
 	// Both the insert URL and the readiness probe are built by concatenating
 	// chBaseURL + "/?query=..."; a trailing slash would produce "//" and every
 	// request would miss ClickHouse's query handler.
 	cfg.chBaseURL = strings.TrimRight(cfg.chBaseURL, "/")
-	cfg.chKey = readSecret("CLICKHOUSE_PASSWORD")
-	cfg.metricsToken = readSecret("METRICS_TOKEN")
-	cfg.tokens = splitTokens(readSecret("LOG_TOKEN"))
+	cfg.chKey = env.secret("CLICKHOUSE_PASSWORD")
+	cfg.metricsToken = env.secret("METRICS_TOKEN")
+	cfg.tokens = splitTokens(env.secret("LOG_TOKEN"))
+	if err := errors.Join(env.errs...); err != nil {
+		return cfg, err
+	}
 	if len(cfg.tokens) == 0 {
 		return cfg, errors.New("LOG_TOKEN (or LOG_TOKEN_FILE) is required")
 	}

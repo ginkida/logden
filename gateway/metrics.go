@@ -24,6 +24,7 @@ type metrics struct {
 	insertRetries    atomic.Int64
 	spoolFiles       atomic.Int64
 	spoolBytes       atomic.Int64
+	spoolOldest      atomic.Int64
 	spoolQuarantined atomic.Int64
 	chReachable      atomic.Int64
 
@@ -82,6 +83,7 @@ func (m *metrics) render() string {
 	counter("logden_spool_quarantined_total", "Spool batches rejected by ClickHouse and quarantined as .bad files.", m.spoolQuarantined.Load())
 	gauge("logden_spool_files", "Batches currently spooled to disk awaiting replay.", m.spoolFiles.Load())
 	gauge("logden_spool_bytes", "Bytes on disk in the spool directory (including .bad and .tmp files).", m.spoolBytes.Load())
+	gauge("logden_spool_oldest_timestamp_seconds", "Modification time of the oldest pending spool file in Unix seconds (0 = none).", m.spoolOldest.Load())
 	gauge("logden_spool_capacity_bytes", "Configured SPOOL_MAX_BYTES (0 = unlimited).", m.spoolCapBytes)
 	gauge("logden_buffer_events", "Events currently waiting in the in-memory buffer.", int64(m.bufferDepth()))
 	gauge("logden_buffer_capacity", "Configured in-memory buffer capacity.", int64(m.bufferCap()))

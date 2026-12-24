@@ -75,7 +75,7 @@ func TestLoadConfigEnv(t *testing.T) {
 	t.Setenv("LOG_TOKEN", "env_token")
 	t.Setenv("LOG_TOKEN_FILE", secretFile)
 	t.Setenv("CLICKHOUSE_URL", "http://clickhouse:8123/")
-	t.Setenv("BATCH_SIZE", "not-a-number") // malformed values fall back to the default
+	t.Setenv("BATCH_SIZE", "250")
 	t.Setenv("FLUSH_INTERVAL", "2s")
 	t.Setenv("RATE_LIMIT_RPS", "5")
 	t.Setenv("TRUSTED_PROXIES", "10.0.0.0/8, 192.168.1.7")
@@ -90,8 +90,8 @@ func TestLoadConfigEnv(t *testing.T) {
 	if cfg.chBaseURL != "http://clickhouse:8123" {
 		t.Fatalf("trailing slash must be trimmed, got %q", cfg.chBaseURL)
 	}
-	if cfg.batchSize != 500 {
-		t.Fatalf("malformed BATCH_SIZE must fall back to the default, got %d", cfg.batchSize)
+	if cfg.batchSize != 250 {
+		t.Fatalf("BATCH_SIZE = %d, want 250", cfg.batchSize)
 	}
 	if cfg.flushInterval != 2*time.Second {
 		t.Fatalf("FLUSH_INTERVAL = %s", cfg.flushInterval)

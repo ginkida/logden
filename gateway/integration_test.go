@@ -7,7 +7,9 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/http/httptest"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"testing"
@@ -99,6 +101,75 @@ func TestIntegrationInsert(t *testing.T) {
 	}
 }
 
+func TestIntegrationSpoolRecoveryAfterRestart(t *testing.T) {
+	chURL := os.Getenv("CLICKHOUSE_URL")
+	if chURL == "" {
+		t.Skip("CLICKHOUSE_URL not set")
+	}
+	chUser, chKey := envOr("CLICKHOUSE_USER", "default"), os.Getenv("CLICKHOUSE_PASSWORD")
+	applySchema(t, chURL, chUser, chKey)
+	// Reproduce an unavailable upstream without disturbing the shared database.
+	// Recovery below sends the persisted bytes to the real ClickHouse instance.
+	unavailable := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		w.WriteHeader(http.StatusServiceUnavailable)
+	}))
+	defer unavailable.Close()
+	cfg := testConfig()
+	cfg.chBaseURL, cfg.chUser, cfg.chKey = unavailable.URL, chUser, chKey
+	cfg.spoolDir, cfg.batchSize, cfg.replayInterval = t.TempDir(), 2, time.Hour
+	project := "recovery_" + strconv.FormatInt(time.Now().UnixNano(), 36)
+	stamp := time.Now().UTC().Add(-time.Minute).Truncate(time.Millisecond)
+	body := fmt.Sprintf(`[{"project":%q,"level":"error","message":"first","timestamp":%q,"context":{"sequence":1}},`+
+		`{"project":%q,"level":"warning","message":"second","timestamp":%q,"context":{"sequence":2}}]`,
+		project, stamp.Format(time.RFC3339Nano), project, stamp.Format(time.RFC3339Nano))
+	before := newServer(cfg)
+	before.ingest.start()
+	func() {
+		defer before.ingest.stop()
+		if rr := doLogs(before, http.MethodPost, "secret", body, nil); rr.Code != http.StatusNoContent {
+			t.Fatalf("offline acceptance: %d %s", rr.Code, rr.Body.String())
+		}
+		waitFor(t, 5*time.Second, func() bool { return before.m.spoolFiles.Load() == 1 })
+	}()
+	before.ingest.client.CloseIdleConnections()
+	if before.m.inserted.Load() != 0 || before.m.dropped.Load() != 0 {
+		t.Fatal("offline batch must be spooled without counting delivery or loss")
+	}
+	names := spoolNames(t, cfg.spoolDir)
+	if len(names) != 1 {
+		t.Fatalf("expected one persisted batch, got %v", names)
+	}
+	if got := strings.TrimSpace(chQuery(t, chURL, chUser, chKey,
+		fmt.Sprintf("SELECT count() FROM logs.logs WHERE project='%s'", project))); got != "0" {
+		t.Fatalf("offline batch unexpectedly reached ClickHouse: %q", got)
+	}
+
+	// Construct an entirely new gateway: no in-memory queue or timestamps survive.
+	cfg.chBaseURL = chURL
+	after := newServer(cfg)
+	after.ingest.start()
+	defer after.ingest.stop()
+	defer after.ingest.client.CloseIdleConnections()
+	waitFor(t, 15*time.Second, func() bool {
+		return after.m.inserted.Load() == 2 && after.m.spoolFiles.Load() == 0
+	})
+	if _, err := os.Stat(filepath.Join(cfg.spoolDir, names[0])); !os.IsNotExist(err) {
+		t.Fatalf("confirmed spool file was not retired: %v", err)
+	}
+	got := strings.TrimSpace(chQuery(t, chURL, chUser, chKey,
+		fmt.Sprintf("SELECT message, level, toString(timestamp), JSONExtractInt(context, 'sequence') "+
+			"FROM logs.logs WHERE project='%s' ORDER BY message", project)))
+	ts := stamp.Format("2006-01-02 15:04:05.000")
+	want := "first\terror\t" + ts + "\t1\nsecond\twarning\t" + ts + "\t2"
+	if got != want {
+		t.Fatalf("persisted rows changed or duplicated after recovery:\ngot %q\nwant %q", got, want)
+	}
+	if after.m.dropped.Load() != 0 || after.m.spoolOldest.Load() != 0 {
+		t.Fatal("recovered queue must have no drops or pending age")
+	}
+}
+
 // applySchema applies clickhouse/schema.sql (several DDL statements split on ';').
 func applySchema(t *testing.T, base, user, key string) {
 	t.Helper()
@@ -131,12 +202,16 @@ func chQuery(t *testing.T, base, user, key, q string) string {
 	if key != "" {
 		req.Header.Set("X-ClickHouse-Key", key)
 	}
-	resp, err := http.DefaultClient.Do(req)
+	client := &http.Client{Timeout: 10 * time.Second}
+	resp, err := client.Do(req)
 	if err != nil {
 		t.Fatalf("ch query: %v", err)
 	}
 	defer resp.Body.Close()
-	b, _ := io.ReadAll(resp.Body)
+	b, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatalf("read ch response: %v", err)
+	}
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("ch query %d: %s", resp.StatusCode, b)
 	}

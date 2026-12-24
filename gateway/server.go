@@ -472,7 +472,7 @@ func newReadinessCache(cfg config, m *metrics, ttl time.Duration) *readinessCach
 		cfg:    cfg,
 		m:      m,
 		ttl:    ttl,
-		client: &http.Client{Timeout: 2 * time.Second},
+		client: newClickHouseClient(2 * time.Second),
 	}
 }
 
@@ -536,6 +536,8 @@ func (rc *readinessCache) probe() bool {
 		return false
 	}
 	defer resp.Body.Close()
-	b, _ := io.ReadAll(io.LimitReader(resp.Body, 16))
-	return resp.StatusCode == http.StatusOK && strings.TrimSpace(string(b)) == "1"
+	b, err := io.ReadAll(io.LimitReader(resp.Body, 17))
+	exception := resp.Header.Get("X-ClickHouse-Exception-Code")
+	return err == nil && len(b) <= 16 && resp.StatusCode == http.StatusOK &&
+		(exception == "" || exception == "0") && strings.TrimSpace(string(b)) == "1"
 }

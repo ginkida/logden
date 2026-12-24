@@ -77,7 +77,9 @@ func TestWorstCaseHeapBudget(t *testing.T) {
 	}
 
 	stop := make(chan struct{})
+	done := make(chan struct{})
 	go func() {
+		defer close(done)
 		tick := time.NewTicker(2 * time.Millisecond)
 		defer tick.Stop()
 		for {
@@ -107,6 +109,7 @@ func TestWorstCaseHeapBudget(t *testing.T) {
 		t.Logf("round %d: buffer events=%d bytes=%d", round, s.ingest.depth(), s.ingest.depthBytes())
 	}
 	close(stop)
+	<-done // finish sampling before reading the peak values
 
 	var ms runtime.MemStats
 	runtime.ReadMemStats(&ms)

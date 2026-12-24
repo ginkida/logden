@@ -53,6 +53,16 @@ groups:
           summary: "Spool >80% of SPOOL_MAX_BYTES"
           description: "Above the cap new batches are dropped. Replay stuck or .bad quarantine files piling up — see RUNBOOK."
 
+      - alert: LogdenSpoolTooOld
+        expr: (time() - logden_spool_oldest_timestamp_seconds > 900) and logden_spool_oldest_timestamp_seconds > 0
+        for: 5m
+        labels: { severity: warning }
+        annotations:
+          summary: "A spool batch has waited more than 15 minutes"
+          description: >-
+            Even a small backlog can hide delayed logs. Check replay errors,
+            ClickHouse insert permissions and spool file readability — see RUNBOOK.
+
       - alert: LogdenRestartLoop
         expr: changes(logden_process_start_time_seconds[15m]) > 2
         labels: { severity: critical }

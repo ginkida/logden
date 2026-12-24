@@ -673,3 +673,36 @@ func TestRetryableInsertErr(t *testing.T) {
 		}
 	}
 }
+
+// The gauges are refreshed once per replay sweep, so during a long sweep they
+// still count files that replay has already removed. A batch must not be dropped
+// for a cap the directory no longer reaches.
+func TestSpoolCapsUseFreshSizeBeforeDropping(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		caps func(*config)
+	}{
+		{"file count cap", func(c *config) { c.spoolMaxFiles = 1 }},
+		{"byte cap", func(c *config) { c.spoolMaxBytes = 8 }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := testConfig()
+			cfg.spoolDir = t.TempDir()
+			tc.caps(&cfg)
+			s := newServer(cfg)
+			s.ingest.spool([]byte("first"), 1)
+			for _, name := range allSpoolEntries(t, cfg.spoolDir) {
+				if err := os.Remove(filepath.Join(cfg.spoolDir, name)); err != nil {
+					t.Fatal(err)
+				}
+			}
+			s.ingest.spool([]byte("second"), 1)
+			if got := s.m.dropped.Load(); got != 0 {
+				t.Fatalf("dropped = %d, want 0: replay had already freed the space", got)
+			}
+			if got := len(allSpoolEntries(t, cfg.spoolDir)); got != 1 {
+				t.Fatalf("spool holds %d files, want 1", got)
+			}
+		})
+	}
+}

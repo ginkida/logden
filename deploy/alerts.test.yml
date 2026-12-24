@@ -1,0 +1,31 @@
+rule_files:
+  - alerts.yml
+evaluation_interval: 1m
+tests:
+  - name: spool age respects empty queues, recent files and recovery
+    interval: 1m
+    input_series:
+      - series: 'logden_spool_oldest_timestamp_seconds{instance="delayed"}'
+        values: '100+0x24 0+0x10'
+      - series: 'logden_spool_oldest_timestamp_seconds{instance="empty"}'
+        values: '0+0x35'
+      - series: 'logden_spool_oldest_timestamp_seconds{instance="recent"}'
+        values: '1200+0x35'
+    alert_rule_test:
+      - eval_time: 20m
+        alertname: LogdenSpoolTooOld
+        exp_alerts: []
+      - eval_time: 22m
+        alertname: LogdenSpoolTooOld
+        exp_alerts:
+          - exp_labels:
+              instance: delayed
+              severity: warning
+            exp_annotations:
+              summary: "A spool batch has waited more than 15 minutes"
+              description: >-
+                Even a small backlog can hide delayed logs. Check replay errors,
+                ClickHouse insert permissions and spool file readability — see RUNBOOK.
+      - eval_time: 26m
+        alertname: LogdenSpoolTooOld
+        exp_alerts: []

@@ -93,3 +93,24 @@ func TestDrainStopsRetriesOfAnInsertAlreadyInFlight(t *testing.T) {
 		t.Fatalf("dropped = %d, want 0 (the batch is spooled, not lost)", got)
 	}
 }
+
+func TestShutdownInterruptsRetryBackoff(t *testing.T) {
+	ing := newServer(testConfig()).ingest
+	finished := make(chan bool, 1)
+	go func() { finished <- ing.waitRetry(time.Hour) }()
+	// Closing stopReplay must wake an ongoing wait as well as prevent one that
+	// has not started yet. An hour-long delay makes this independent of jitter.
+	ing.draining.Store(true)
+	close(ing.stopReplay)
+	select {
+	case retry := <-finished:
+		if retry {
+			t.Fatal("shutdown must cancel retry backoff")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("retry backoff delayed shutdown")
+	}
+	if ing.waitRetry(0) {
+		t.Fatal("an expired timer must not allow a retry during drain")
+	}
+}

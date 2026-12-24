@@ -3,7 +3,6 @@ package main
 import (
 	"crypto/subtle"
 	"fmt"
-	"log/slog"
 	"net"
 	"net/http"
 	"os"
@@ -20,47 +19,7 @@ func envOr(k, def string) string {
 	return def
 }
 
-func envInt(k string, def int) int {
-	if v := os.Getenv(k); v != "" {
-		if n, err := strconv.Atoi(v); err == nil {
-			return n
-		}
-	}
-	return def
-}
-
-func envFloat(k string, def float64) float64 {
-	if v := os.Getenv(k); v != "" {
-		if f, err := strconv.ParseFloat(v, 64); err == nil {
-			return f
-		}
-	}
-	return def
-}
-
-func envDur(k string, def time.Duration) time.Duration {
-	if v := os.Getenv(k); v != "" {
-		if d, err := time.ParseDuration(v); err == nil {
-			return d
-		}
-	}
-	return def
-}
-
 func itoa(n int) string { return strconv.Itoa(n) }
-
-// readSecret supports the *_FILE pattern (docker/compose secrets):
-// if NAME_FILE is set, read the secret from the file, otherwise from NAME.
-func readSecret(name string) string {
-	if path := os.Getenv(name + "_FILE"); path != "" {
-		b, err := os.ReadFile(path)
-		if err == nil {
-			return strings.TrimSpace(string(b))
-		}
-		slog.Warn("cannot read secret file", "env", name+"_FILE", "err", err)
-	}
-	return os.Getenv(name)
-}
 
 // splitTokens splits LOG_TOKEN on commas and newlines only. Spaces and tabs are
 // NOT separators: a passphrase with a space in it would otherwise become several
@@ -128,19 +87,6 @@ func isTrusted(ip net.IP, nets []*net.IPNet) bool {
 		}
 	}
 	return false
-}
-
-func parseLevel(s string) slog.Level {
-	switch strings.ToLower(strings.TrimSpace(s)) {
-	case "debug":
-		return slog.LevelDebug
-	case "warn", "warning":
-		return slog.LevelWarn
-	case "error":
-		return slog.LevelError
-	default:
-		return slog.LevelInfo
-	}
 }
 
 // rateLimiter is a simple token bucket on the stdlib (no golang.org/x/time/rate).

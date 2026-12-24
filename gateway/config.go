@@ -2,6 +2,7 @@ package main
 
 import (
 	"errors"
+	"math"
 	"net/url"
 	"strings"
 )
@@ -17,6 +18,8 @@ func (c config) validate() error {
 	}
 
 	add(c.listenAddr == "", "LISTEN_ADDR must not be empty")
+	add(!plainIdentifier(c.chDatabase), "CLICKHOUSE_DB must match [A-Za-z_][A-Za-z0-9_]*")
+	add(!plainIdentifier(c.chTable), "CLICKHOUSE_TABLE must match [A-Za-z_][A-Za-z0-9_]*")
 	add(c.bufferSize <= 0, "BUFFER_SIZE must be > 0")
 	add(c.batchSize <= 0, "BATCH_SIZE must be > 0")
 	add(c.flushInterval <= 0, "FLUSH_INTERVAL must be > 0")
@@ -29,6 +32,9 @@ func (c config) validate() error {
 	add(c.maxBatchEvents <= 0, "MAX_BATCH_EVENTS must be > 0")
 	add(c.retention <= 0, "RETENTION must be > 0")
 	add(c.rateLimit < 0, "RATE_LIMIT_RPS must be >= 0")
+	add(math.IsNaN(c.rateLimit) || math.IsInf(c.rateLimit, 0), "RATE_LIMIT_RPS must be finite")
+	add(c.rateBurst < 0, "RATE_BURST must be >= 0")
+	add(math.IsNaN(c.rateBurst) || math.IsInf(c.rateBurst, 0), "RATE_BURST must be finite")
 	add(c.spoolDir != "" && c.spoolMaxFiles <= 0, "SPOOL_MAX_FILES must be > 0 when SPOOL_DIR is set")
 	// Byte caps: 0 disables a cap; a non-zero cap must admit at least one
 	// max-size request, otherwise the gateway rejects everything.
@@ -48,7 +54,7 @@ func (c config) validate() error {
 	// invalid UTF-8 reached ~3x, because the JSON decoder expands every bad byte
 	// in `message` into a 3-byte U+FFFD. The inflight floor only needs 1×: that
 	// budget is charged for the raw bytes read, not for the rows.
-	add(c.bufferMaxBytes > 0 && c.bufferMaxBytes < 2*c.maxBodyBytes,
+	add(c.bufferMaxBytes > 0 && c.bufferMaxBytes/2 < c.maxBodyBytes,
 		"BUFFER_MAX_BYTES must be >= 2× MAX_BODY_BYTES (serialized rows are larger than the raw body)")
 	add(c.maxInflightBytes > 0 && c.maxInflightBytes < c.maxBodyBytes,
 		"MAX_INFLIGHT_BODY_BYTES must be >= MAX_BODY_BYTES (one max-size request must fit)")
@@ -56,7 +62,7 @@ func (c config) validate() error {
 	u, err := url.Parse(c.chBaseURL)
 	switch {
 	case err != nil || u.Host == "" || (u.Scheme != "http" && u.Scheme != "https"):
-		errs = append(errs, "CLICKHOUSE_URL must be a valid http(s) URL")
+		errs = append(errs, "CLICKHOUSE_URL must be a valid http(s) URL (an IPv6 address needs brackets: http://[::1]:8123)")
 	case u.Path != "" && u.Path != "/":
 		// The insert URL is built as chBaseURL + "/?query=...", so a path prefix
 		// silently points every insert at something that is not ClickHouse's
@@ -77,4 +83,20 @@ func (c config) validate() error {
 		return errors.New("invalid config: " + strings.Join(errs, "; "))
 	}
 	return nil
+}
+
+// Database and table names are interpolated into INSERT as identifiers, not SQL
+// fragments. Restrict configuration to the unquoted identifier spelling.
+func plainIdentifier(value string) bool {
+	if value == "" {
+		return false
+	}
+	for i := 0; i < len(value); i++ {
+		c := value[i]
+		if c == '_' || c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || i > 0 && c >= '0' && c <= '9' {
+			continue
+		}
+		return false
+	}
+	return true
 }

@@ -59,24 +59,20 @@ type ingester struct {
 }
 
 func newIngester(cfg config, m *metrics) *ingester {
-	transport := &http.Transport{
-		MaxIdleConns:        64,
-		MaxIdleConnsPerHost: 64,
-		IdleConnTimeout:     90 * time.Second,
-	}
 	insertURL := cfg.chBaseURL + "/?" + url.Values{
 		"query": {fmt.Sprintf(
 			"INSERT INTO %s.%s (timestamp, project, level, message, context, source_ip) FORMAT JSONEachRow",
 			cfg.chDatabase, cfg.chTable)},
 		"async_insert":          {"1"},
 		"wait_for_async_insert": {"1"}, // wait for the flush to be acked => we learn about errors
+		"wait_end_of_query":     {"1"}, // delay HTTP headers until query completion
 	}.Encode()
 
 	return &ingester{
 		cfg:        cfg,
 		m:          m,
 		ch:         make(chan []byte, cfg.bufferSize),
-		client:     &http.Client{Timeout: 30 * time.Second, Transport: transport},
+		client:     newClickHouseClient(30 * time.Second),
 		insertURL:  insertURL,
 		stopReplay: make(chan struct{}),
 	}
@@ -195,6 +191,10 @@ func (ing *ingester) worker() {
 			return
 		}
 		ing.flush(batch)
+		// Reslicing alone leaves row pointers in the backing array, retaining
+		// the last batch indefinitely on an idle gateway after releasing its
+		// byte budget. Clear the pointers before reusing the slice storage.
+		clear(batch)
 		// The batch has left memory (inserted, spooled or dropped) — only now
 		// release its bytes from the budget, so the buffer and the in-flight
 		// batch stay under BUFFER_MAX_BYTES together.
@@ -240,20 +240,11 @@ func (ing *ingester) insertWithRetry(body []byte) error {
 	backoff := 200 * time.Millisecond
 	for attempt := 0; attempt <= retries; attempt++ {
 		if attempt > 0 {
-			// Re-read the flag instead of trusting the snapshot above: stop() flips
-			// it while this batch may already be inside the loop, and that batch
-			// would then keep the full retry schedule (~10s at the defaults) even
-			// though the drain promises a single attempt. Straight to the spool —
-			// the remainder has to be durable before stop_grace_period runs out,
-			// otherwise SIGKILL lands mid-drain and the events are lost outright.
-			if ing.draining.Load() {
+			if !ing.waitRetry(backoff) {
 				break
 			}
 			ing.m.insertRetries.Add(1)
-			time.Sleep(backoff)
-			if backoff < 5*time.Second {
-				backoff *= 2
-			}
+			backoff = min(backoff*2, 5*time.Second)
 		}
 		if err = ing.insertOnce(body); err == nil {
 			return nil
@@ -263,6 +254,23 @@ func (ing *ingester) insertWithRetry(body []byte) error {
 		}
 	}
 	return err
+}
+
+// waitRetry lets shutdown interrupt an outage backoff, so the failed batch can
+// reach the spool immediately. Recheck draining after the timer fires: the timer
+// and shutdown may become ready together, and select may choose either one.
+func (ing *ingester) waitRetry(delay time.Duration) bool {
+	if ing.draining.Load() {
+		return false
+	}
+	timer := time.NewTimer(delay)
+	defer timer.Stop()
+	select {
+	case <-ing.stopReplay:
+		return false
+	case <-timer.C:
+		return !ing.draining.Load()
+	}
 }
 
 // retryableInsertErr reports whether another attempt could plausibly succeed.
@@ -280,6 +288,10 @@ func retryableInsertErr(err error) bool {
 }
 
 func (ing *ingester) insertOnce(body []byte) error {
+	return ing.insertReader(bytes.NewReader(body), int64(len(body)))
+}
+
+func (ing *ingester) insertReader(body io.Reader, size int64) error {
 	timeout := 15 * time.Second
 	if ing.draining.Load() {
 		timeout = 3 * time.Second
@@ -287,9 +299,13 @@ func (ing *ingester) insertOnce(body []byte) error {
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, ing.insertURL, bytes.NewReader(body))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, ing.insertURL, body)
 	if err != nil {
 		return err
+	}
+	req.ContentLength = size
+	if size == 0 {
+		req.Body = http.NoBody
 	}
 	req.Header.Set("X-ClickHouse-User", ing.cfg.chUser)
 	if ing.cfg.chKey != "" {
@@ -308,7 +324,20 @@ func (ing *ingester) insertOnce(body []byte) error {
 		b, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
 		return &chStatusError{code: resp.StatusCode, msg: string(bytes.TrimSpace(b))}
 	}
-	_, _ = io.Copy(io.Discard, resp.Body)
+	// INSERT has no result rows. Even with response buffering, ClickHouse can
+	// send 200 before reporting an exception. Require a complete, empty reply
+	// before retiring a spool file or counting the batch as inserted. Bound the
+	// read so a misconfigured upstream cannot allocate an arbitrary response.
+	b, err := io.ReadAll(io.LimitReader(resp.Body, 513))
+	if err != nil {
+		return fmt.Errorf("clickhouse response incomplete: %w", err)
+	}
+	if code := resp.Header.Get("X-ClickHouse-Exception-Code"); code != "" && code != "0" {
+		return fmt.Errorf("clickhouse exception %s: %.512s", code, bytes.TrimSpace(b))
+	}
+	if len(b) > 512 || len(bytes.TrimSpace(b)) != 0 {
+		return fmt.Errorf("clickhouse unexpected INSERT response: %.512s", bytes.TrimSpace(b))
+	}
 	return nil
 }
 
@@ -319,14 +348,19 @@ func (ing *ingester) spool(body []byte, n int) {
 		ing.m.dropped.Add(int64(n))
 		return
 	}
-	if int(ing.m.spoolFiles.Load()) >= ing.cfg.spoolMaxFiles {
+	// Replay refreshes the gauges once per sweep, so they may still count files it
+	// has already removed: rescan before dropping a batch for a cap.
+	if ing.spoolFilesFull() || ing.spoolBytesFull(len(body)) {
+		ing.updateSpoolGauge()
+	}
+	if ing.spoolFilesFull() {
 		ing.m.dropped.Add(int64(n))
 		slog.Error("spool full, dropping batch", "events", n)
 		return
 	}
 	// Byte cap on top of the file-count cap: quarantined .bad files also hold
 	// disk space and are counted, so a poisoned spool can't fill the volume.
-	if ing.cfg.spoolMaxBytes > 0 && ing.m.spoolBytes.Load()+int64(len(body)) > ing.cfg.spoolMaxBytes {
+	if ing.spoolBytesFull(len(body)) {
 		ing.m.dropped.Add(int64(n))
 		slog.Error("spool byte cap reached, dropping batch",
 			"events", n, "spool_bytes", ing.m.spoolBytes.Load(), "cap", ing.cfg.spoolMaxBytes)
@@ -354,6 +388,14 @@ func (ing *ingester) spool(body []byte, n int) {
 	}
 	syncDir(ing.cfg.spoolDir) // the rename itself must be durable, not just the bytes
 	ing.updateSpoolGauge()
+}
+
+func (ing *ingester) spoolFilesFull() bool {
+	return int(ing.m.spoolFiles.Load()) >= ing.cfg.spoolMaxFiles
+}
+
+func (ing *ingester) spoolBytesFull(add int) bool {
+	return ing.cfg.spoolMaxBytes > 0 && ing.m.spoolBytes.Load()+int64(add) > ing.cfg.spoolMaxBytes
 }
 
 // syncDir fsyncs a directory so a rename into it survives a power loss. Best
@@ -446,6 +488,9 @@ func parseSpoolSeq(name string) (uint64, bool) {
 
 func (ing *ingester) replayLoop() {
 	defer ing.wg.Done()
+	// A restart often follows recovery from an outage. Deliver the existing
+	// backlog immediately; replayOnce already observes stopReplay between files.
+	ing.replayOnce()
 	interval := ing.cfg.replayInterval
 	if interval <= 0 {
 		interval = 30 * time.Second
@@ -476,14 +521,16 @@ func (ing *ingester) replayOnce() {
 		default:
 		}
 		path := filepath.Join(ing.cfg.spoolDir, name)
-		body, err := os.ReadFile(path)
+		file, n, size, err := openSpoolBatch(path, ing.stopReplay)
 		if err != nil {
 			// Undeliverable and invisible otherwise: nothing else reports a spool
 			// file that cannot be read.
 			slog.Error("spool file unreadable, skipping", "file", name, "err", err)
 			continue
 		}
-		if err := ing.insertOnce(body); err != nil {
+		err = ing.insertReader(io.NewSectionReader(file, 0, size), size)
+		_ = file.Close()
+		if err != nil {
 			// 400 = ClickHouse parsed the request and rejected the data itself
 			// (corrupt file, incompatibility after a migration). Retries are
 			// useless, and an indefinite return would block the whole spool
@@ -492,14 +539,13 @@ func (ing *ingester) replayOnce() {
 			// the next tick, as before.
 			var se *chStatusError
 			if errors.As(err, &se) && se.code == http.StatusBadRequest {
-				ing.quarantine(path, name, body, err)
+				ing.quarantine(path, name, n, err)
 				continue
 			}
 			slog.Warn("spool replay failed, will retry later", "file", name, "err", err)
 			return // ClickHouse still unavailable — wait for the next tick
 		}
-		n := bytes.Count(body, []byte("\n")) + 1
-		ing.m.inserted.Add(int64(n))
+		ing.m.inserted.Add(n)
 		if err := os.Remove(path); err != nil {
 			// The batch IS delivered. Leaving the file in place would re-insert it
 			// on every tick forever (unbounded duplicates), so get it out of the
@@ -516,14 +562,13 @@ func (ing *ingester) replayOnce() {
 // quarantine removes a file rejected by ClickHouse from the replay queue by
 // renaming it to *.bad (the spool's suffix filter no longer sees it). The file
 // stays on disk for manual inspection — see RUNBOOK.
-func (ing *ingester) quarantine(path, name string, body []byte, cause error) {
+func (ing *ingester) quarantine(path, name string, n int64, cause error) {
 	bad := path + ".bad"
 	if err := os.Rename(path, bad); err != nil {
 		slog.Error("spool quarantine failed", "file", name, "err", err)
 		return
 	}
-	n := bytes.Count(body, []byte("\n")) + 1
-	ing.m.dropped.Add(int64(n)) // delivery didn't happen — this is loss, the alert should fire
+	ing.m.dropped.Add(n) // delivery didn't happen — this is loss, the alert should fire
 	ing.m.spoolQuarantined.Add(1)
 	slog.Error("spool batch rejected by clickhouse, quarantined", "file", name+".bad", "events", n, "err", cause)
 	// The gauge is refreshed once per sweep by replayOnce, the only caller.
@@ -571,7 +616,9 @@ func (ing *ingester) spoolFilesList() []string {
 	return names
 }
 
-// updateSpoolGauge refreshes both spool gauges: the replayable file count
+// updateSpoolGauge refreshes spool gauges: the replayable file count and oldest
+// file modification time, plus total bytes. Age uses file metadata so restarts
+// preserve it without parsing rows or allocating additional buffers.
 // (*.ndjson only, as before) and the total bytes of ALL files in the spool dir
 // (.ndjson + .bad + .tmp) — the byte cap must see everything that holds disk.
 func (ing *ingester) updateSpoolGauge() {
@@ -579,7 +626,7 @@ func (ing *ingester) updateSpoolGauge() {
 	if err != nil {
 		return
 	}
-	var files, bytesTotal int64
+	var files, bytesTotal, oldest int64
 	for _, e := range entries {
 		if e.IsDir() {
 			continue
@@ -589,8 +636,15 @@ func (ing *ingester) updateSpoolGauge() {
 		}
 		if info, err := e.Info(); err == nil {
 			bytesTotal += info.Size()
+			if strings.HasSuffix(e.Name(), ".ndjson") {
+				stamp := info.ModTime().Unix()
+				if oldest == 0 || stamp < oldest {
+					oldest = stamp
+				}
+			}
 		}
 	}
 	ing.m.spoolFiles.Store(files)
 	ing.m.spoolBytes.Store(bytesTotal)
+	ing.m.spoolOldest.Store(oldest)
 }
