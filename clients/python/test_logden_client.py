@@ -166,7 +166,7 @@ class SplitTest(GatewayCase):
         # Concurrent log() calls can push the buffer past MAX_BATCH between two
         # flushes, which no public call can produce deterministically; the
         # gateway would answer 413 for the whole request.
-        log._buf = [
+        log._buf += [
             {"project": "proj", "level": "info", "message": "e%d" % i}
             for i in range(MAX_BATCH + 7)
         ]
@@ -205,7 +205,7 @@ class SplitTest(GatewayCase):
 
     def test_max_batch_override_drives_the_split(self):
         log = self.client(max_batch=10)
-        log._buf = [
+        log._buf += [
             {"project": "proj", "level": "info", "message": "e%d" % i}
             for i in range(23)
         ]
@@ -421,6 +421,62 @@ class FlushTest(GatewayCase):
         log.close()
         log.close()
         self.assertEqual(self.messages(), ["one"])
+
+
+class ReentrantFlushTest(GatewayCase):
+    def test_flush_interrupted_by_another_flush(self):
+        # A SIGTERM handler that logs and flushes can interrupt a flush on the
+        # same thread between any two lines. Each event must leave the buffer
+        # exactly once: not twice, and not without being sent.
+        log = self.client(batch=100, interval=60)
+        self._interrupt_every_line(log, log.flush)
+
+    def test_overflow_interrupted_by_a_flush(self):
+        log = self.client(batch=100, interval=60, on_error=lambda e: None)
+        log._max_buffer = 5
+        # The sixth event overflows, but the interrupting flushes empty the
+        # buffer first: recording must not fail because nothing is left to drop.
+        self._interrupt_every_line(log, lambda: log.info("sixth"), lossless=False)
+        self.assertIn("sixth", self.messages())
+
+    def _interrupt_every_line(self, log, action, lossless=True):
+        client_file = LoggerClient.flush.__code__.co_filename
+        sent = ["event %d" % i for i in range(5)]
+        for message in sent:
+            log.info(message)
+
+        def trace(frame, kind, _arg):
+            if frame.f_code.co_filename != client_file:
+                return None
+            if kind == "line":
+                for _ in range(2):
+                    sent.append("nested %d" % len(sent))
+                    log.info(sent[-1])
+                    log.flush()
+                sent.append("nested %d" % len(sent))
+                log.info(sent[-1])
+            return trace
+
+        sys.settrace(trace)
+        try:
+            action()
+        finally:
+            sys.settrace(None)
+        log.flush()
+        self.assertGreater(len(sent), 20, "the trace never re-entered")
+        delivered = self.messages()
+        self.assertEqual(len(delivered), len(set(delivered)), "sent twice")
+        if lossless:
+            self.assertEqual(sorted(delivered), sorted(sent))
+
+    def test_non_positive_interval_keeps_the_flusher_alive(self):
+        for interval in (0, -1):
+            with self.subTest(interval=interval):
+                before = len(self.events())
+                log = self.client(batch=100, interval=interval)
+                self.assertEqual(log._interval, 1.0)
+                log.info("event")
+                self.assertTrue(self.wait_for(lambda: len(self.events()) > before))
 
 
 class NonBlockingTest(GatewayCase):

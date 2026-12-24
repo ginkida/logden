@@ -47,6 +47,7 @@ re-send the same inherited backlog, and what keeps two processes from
 interleaving their bytes on one TCP stream.
 """
 
+import collections
 import datetime
 import http.client
 import json
@@ -358,9 +359,11 @@ class LoggerClient:
         self._path = url.path + "/logs"
         # Kept on the instance because the flusher has to be re-created with the
         # same interval in a forked child.
-        self._interval = interval
+        # Zero would spin the flusher and a negative value would kill it, so both
+        # mean the default, as in the Go client.
+        self._interval = 1.0 if interval is not None and interval <= 0 else interval
         self._pid = os.getpid()
-        self._buf = []
+        self._buf = collections.deque()
         self._dropped = 0
         # Both locks are reentrant because logging can interrupt itself: a signal
         # handler or a __del__ that logs runs on this very thread, possibly while
@@ -395,15 +398,17 @@ class LoggerClient:
         if self.batch > 0:
             with self._lock:
                 self._buf.append(event)
-                overflow = len(self._buf) - self._max_buffer
-                if overflow > 0:
+                while len(self._buf) > self._max_buffer:
                     # Drop the OLDEST. Keeping the newest is what keeps the log
                     # describing the situation as it is now: a buffer frozen at
                     # the moment it filled would hide the very outage that
                     # filled it. The count is reported through on_error, so the
                     # missing head is never a silent hole.
-                    del self._buf[:overflow]
-                    self._dropped += overflow
+                    try:
+                        self._buf.popleft()
+                    except IndexError:
+                        break  # a re-entrant flush has just emptied it
+                    self._dropped += 1
                 full = len(self._buf) >= self.batch
             if full:
                 # Wake the flusher instead of sending here: doing the request on
@@ -452,10 +457,15 @@ class LoggerClient:
         first_error = None
         while sent < pending:
             with self._lock:
-                chunk = self._buf[: self._max_batch]
-                # Shrink the list in place: rebuilding it would lose an event
-                # that re-entrant logging appends between the two slices.
-                del self._buf[: len(chunk)]
+                # One event at a time, each removed as it is taken: re-entrant
+                # logging can append or flush between any two steps, and copying
+                # a slice first would then send events twice and lose others.
+                chunk = []
+                while self._buf and len(chunk) < self._max_batch:
+                    try:
+                        chunk.append(self._buf.popleft())
+                    except IndexError:
+                        break  # a re-entrant flush took the last one
             if not chunk:
                 break
             sent += len(chunk)
@@ -542,7 +552,7 @@ class LoggerClient:
         self._pid = pid
         self._lock = threading.RLock()
         self._conn_lock = threading.RLock()
-        self._buf = []
+        self._buf = collections.deque()
         self._dropped = 0
         # The inherited sockets are the parent's: two processes writing into one
         # TCP stream interleave their bytes. Closing here releases only the
