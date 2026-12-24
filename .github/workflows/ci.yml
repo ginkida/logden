@@ -50,7 +50,12 @@ jobs:
         run: go build -o /dev/null ./...
       - name: client (go) tests
         working-directory: clients/go
-        run: go test ./...
+        run: go test -race ./...
+      - name: client (go) lint
+        working-directory: clients/go
+        run: |
+          go vet ./...
+          go run honnef.co/go/tools/cmd/staticcheck@v0.7.0 ./...
       - name: loadtest builds
         working-directory: tools/loadtest
         run: |
@@ -113,7 +118,7 @@ jobs:
         # would reach the greps instead of stopping the step.
         run: |
           set -eo pipefail
-          go test -tags=integration -v ./... 2>&1 | tee "$RUNNER_TEMP/integration.log"
+          go test -race -tags=integration -v ./... 2>&1 | tee "$RUNNER_TEMP/integration.log"
           log="$RUNNER_TEMP/integration.log"
           if grep -q '^--- SKIP: TestIntegration' "$log"; then
             echo "::error::integration tests skipped - ClickHouse was not reachable"
@@ -199,11 +204,20 @@ jobs:
           fi
       - name: php example parses
         run: php -l examples/LoggerGatewayHandler.php
+      - name: php handler behaviour
+        run: php examples/tests/handler_test.php
+      - name: operational script tests
+        run: python3 -m unittest discover -s deploy -p 'test_*.py'
       - name: promtool check rules
         run: >-
           docker run --rm -v "$PWD/deploy:/d:ro" --entrypoint promtool
           prom/prometheus:v3.12.0@sha256:69f5241418838263316593f7274a304b095c40bcf22e57272865da91bd60a8ac
           check rules /d/alerts.yml
+      - name: promtool test rules
+        run: >-
+          docker run --rm -v "$PWD/deploy:/d:ro" -w /d --entrypoint promtool
+          prom/prometheus:v3.12.0@sha256:69f5241418838263316593f7274a304b095c40bcf22e57272865da91bd60a8ac
+          test rules alerts.test.yml
       - name: promtool check config
         # rule_files paths resolve relative to the config file's own directory,
         # so mounting deploy/ as /d lets the example reach alerts.yml with no
