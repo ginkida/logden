@@ -8,7 +8,7 @@ use Monolog\LogRecord;
 
 /**
  * Custom Monolog handler: ships records to logden.
- * Compatible with Laravel 9+ / Monolog 3, PHP 8.0+.
+ * For Laravel applications using Monolog 3 (PHP 8.1+).
  *
  * 1) config/logging.php → add to the 'channels' array:
  *
@@ -92,19 +92,33 @@ class LoggerGatewayHandler extends AbstractProcessingHandler
                 $json = json_encode($payload, $flags);
             }
             if ($json === false) {
+                $this->reportFailure('JSON encoding failed');
                 return;
             }
 
-            Http::withToken(config('services.logden.token'))
+            $response = Http::withToken(config('services.logden.token'))
                 ->withBody($json, 'application/json')
+                ->withoutRedirecting()
                 ->timeout(2)
                 ->post(rtrim((string) config('services.logden.url'), '/').'/logs');
+            if ($response->status() !== 204) {
+                $this->reportFailure('gateway returned HTTP '.$response->status());
+            }
+        } catch (\Throwable $error) {
+            // Exception messages can contain request URLs, credentials or payloads.
+            // The class is enough to distinguish transport and encoding failures.
+            $this->reportFailure('delivery failed ('.$error::class.')');
+        }
+    }
+
+    private function reportFailure(string $reason): void
+    {
+        try {
+            // Bypass Laravel channels: a channel fallback can recurse into this
+            // handler when it is part of the default stack.
+            error_log('logden: '.$reason);
         } catch (\Throwable) {
-            // Deliberate last resort: logging must never break the request, and there is
-            // no safe place to report from here — a Log::channel() fallback recurses if
-            // the named channel resolves back into a stack holding this handler. If you
-            // add one, name a channel that provably excludes it and keep it in its own
-            // try/catch. On high-traffic paths, move the send logic to a queue (dispatch).
+            // Failure of the diagnostic sink must not break the application.
         }
     }
 
