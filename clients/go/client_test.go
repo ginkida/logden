@@ -703,6 +703,77 @@ func TestOversizedSingleEventIsReportedNotSent(t *testing.T) {
 	}
 }
 
+// The body cap has to measure what the event really weighs. json.Marshal spells
+// < > & as 6-byte escapes, which pushed markup- and URL-heavy events over the cap
+// and dropped them, while the Node and Python clients delivered the same event.
+func TestHTMLCharactersAreNotInflatedPastTheBodyCap(t *testing.T) {
+	payload := strings.Repeat("<a>&", 200) // 800 bytes raw, 3 of 4 bytes escapable
+	for name, eventContext := range map[string]map[string]any{
+		"plain":            {"html": payload},
+		"context fallback": {"ratio": math.NaN()},
+	} {
+		t.Run(name, func(t *testing.T) {
+			var raw []byte
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				raw, _ = io.ReadAll(r.Body)
+				w.WriteHeader(http.StatusNoContent)
+			}))
+			defer srv.Close()
+
+			c := New(srv.URL, "tok", "proj", WithLimits(0, 2048))
+			if err := c.Error(payload, eventContext); errors.Is(err, ErrEventTooLarge) {
+				t.Fatalf("an event that fits the cap was dropped: %v", err)
+			}
+			var arr []Event
+			if err := json.Unmarshal(raw, &arr); err != nil || len(arr) != 1 {
+				t.Fatalf("body %.80q: %d events, err %v", raw, len(arr), err)
+			}
+			if arr[0].Message != payload {
+				t.Fatalf("message arrived altered: %.80q", arr[0].Message)
+			}
+			if raw[len(raw)-1] != ']' {
+				t.Fatalf("body ends in %q, want the closing bracket", raw[len(raw)-1])
+			}
+		})
+	}
+}
+
+type panickingMarshaler struct{}
+
+func (panickingMarshaler) MarshalJSON() ([]byte, error) { panic("application bug") }
+
+// MarshalJSON is application code. In batch mode it runs on the flusher's
+// goroutine, where a panic has no caller to recover it and kills the process.
+func TestPanickingMarshalerCostsOnlyItsOwnContext(t *testing.T) {
+	var got []Event
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var arr []Event
+		b, _ := io.ReadAll(r.Body)
+		_ = json.Unmarshal(b, &arr)
+		got = append(got, arr...)
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer srv.Close()
+
+	c := New(srv.URL, "tok", "proj")
+	err := c.send([]Event{
+		{Project: "proj", Message: "good one"},
+		{Project: "proj", Message: "poison", Context: map[string]any{"v": panickingMarshaler{}}},
+		{Project: "proj", Message: "good two"},
+	})
+	if err == nil {
+		t.Fatal("the dropped context must be reported to the caller")
+	}
+	if len(got) != 3 {
+		t.Fatalf("delivered %d events, want 3", len(got))
+	}
+	for _, e := range got {
+		if e.Message == "poison" && e.Context["_unserializable"] != true {
+			t.Fatalf("poisoned event arrived with context %v", e.Context)
+		}
+	}
+}
+
 // The unencodable-context fallback can itself produce an oversized body; the
 // event must not disappear between the two guards.
 func TestOversizedAfterContextFallbackIsReported(t *testing.T) {

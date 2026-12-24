@@ -12,9 +12,11 @@ import datetime
 import http.client
 import io
 import json
+import logging
 import math
 import os
 import socket
+import sys
 import threading
 import time
 import traceback
@@ -22,6 +24,7 @@ import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from logden_client import (
+    LogdenHandler,
     MAX_BATCH,
     MAX_BODY_BYTES,
     MAX_BUFFER,
@@ -356,6 +359,35 @@ class EncodeTest(GatewayCase):
         # An empty array is a 400 "empty" at the gateway.
         self.assertEqual(self.bodies(), [])
 
+    def test_context_whose_str_raises_costs_only_its_own_context(self):
+        # default=str runs application code, which can raise anything at all —
+        # not just the ValueError/TypeError the encoder itself produces.
+        class Hostile:
+            def __str__(self):
+                raise RuntimeError("detached instance")
+
+        log = self.client(batch=100, interval=60)
+        log.info("good one")
+        log.info("hostile", {"obj": Hostile()})
+        log.info("good two")
+        with self.assertRaises(RuntimeError):
+            log.flush()
+        self.assertEqual(self.messages(), ["good one", "hostile", "good two"])
+        self.assertEqual(self.events()[1]["context"], {"_unserializable": True})
+
+    def test_context_nested_too_deep_costs_only_its_own_context(self):
+        deep = {}
+        for _ in range(100000):
+            deep = {"d": deep}
+        log = self.client(batch=100, interval=60)
+        log.info("good one")
+        log.info("deep", deep)
+        log.info("good two")
+        with self.assertRaises(RecursionError):
+            log.flush()
+        self.assertEqual(self.messages(), ["good one", "deep", "good two"])
+        self.assertEqual(self.events()[1]["context"], {"_unserializable": True})
+
     def test_datetime_context_is_stringified(self):
         log = self.client()
         log.info("when", {"at": datetime.date(2026, 8, 28)})
@@ -467,6 +499,18 @@ class BufferCapTest(GatewayCase):
 
 
 class ErrorSinkTest(GatewayCase):
+    def test_only_204_confirms_delivery(self):
+        client = self.client()
+        for status in (200, 201, 202, 204, 301, 302, 303, 307, 308):
+            with self.subTest(status=status):
+                self.server.status = status
+                if status == 204:
+                    client.info("message")
+                else:
+                    with self.assertRaises(GatewayError) as caught:
+                        client.info("message")
+                    self.assertEqual(caught.exception.status, status)
+
     def test_background_failure_reaches_on_error_with_the_gateway_reason(self):
         self.server.status = 400
         self.server.reply = '{"error":"all_invalid"}'
@@ -823,6 +867,153 @@ class ForkTest(GatewayCase):
         # the kernel keeps the connection until the last one goes.
         self.assertIn("parent only", self.messages())
         self.assertEqual(self.server.connections, before + 1, "the parent reconnected")
+
+
+class LoggingHandlerTest(GatewayCase):
+    def handler(self, **options):
+        handler = LogdenHandler(self.endpoint, "token", "app", **options)
+        self.addCleanup(handler.close)
+        return handler
+
+    def test_record_time_extras_and_batching(self):
+        handler = self.handler(batch=100, interval=60)
+        logger = logging.Logger("billing", logging.DEBUG)
+        logger.addHandler(handler)
+        handler.setLevel(logging.WARNING)
+        logger.info("filtered")
+        record = logger.makeRecord(
+            "billing",
+            logging.WARNING,
+            "billing.py",
+            42,
+            "order %s",
+            (123,),
+            None,
+            func="pay",
+            extra={"order_id": 123},
+        )
+        record.created = 1700000000.125
+        logger.handle(record)
+        self.assertEqual(self.events(), [])
+        handler.close()
+        handler.close()
+        events = self.events()
+        self.assertEqual(len(events), 1)
+        self.assertEqual(events[0]["message"], "order 123")
+        self.assertEqual(events[0]["level"], "warning")
+        self.assertEqual(events[0]["timestamp"], "2023-11-14T22:13:20.125000+00:00")
+        self.assertEqual(
+            events[0]["context"],
+            {
+                "logger": "billing",
+                "module": "billing",
+                "function": "pay",
+                "line": 42,
+                "extra": {"order_id": 123},
+            },
+        )
+
+    def test_formatter_and_exception_traceback(self):
+        handler = self.handler()
+        handler.setFormatter(logging.Formatter("%(name)s: %(message)s"))
+        logger = logging.Logger("worker")
+        logger.addHandler(handler)
+        try:
+            raise ValueError("failed job")
+        except ValueError:
+            logger.exception("job %s", 7)
+        event = self.events()[0]
+        self.assertTrue(event["message"].startswith("worker: job 7"))
+        self.assertIn("ValueError: failed job", event["message"])
+        self.assertEqual(event["level"], "error")
+
+    def test_failures_use_error_sink(self):
+        errors = []
+        handler = self.handler(on_error=errors.append)
+        logger = logging.Logger("worker")
+        logger.addHandler(handler)
+        self.server.status = 503
+        logger.error("cannot send")
+        self.assertEqual(len(errors), 1)
+        self.assertIsInstance(errors[0], GatewayError)
+        logger.error("bad format %d", "not a number")
+        self.assertEqual(len(errors), 2)
+
+    def test_blank_message_is_replaced(self):
+        # The gateway discards an event without a message, and inside a batch it
+        # still answers 204, so the fields would vanish without a report.
+        handler = self.handler()
+        logger = logging.Logger("worker")
+        logger.addHandler(handler)
+        logger.error(" ", extra={"order_id": 7})
+        (event,) = self.events()
+        self.assertEqual(event["message"], "(empty message)")
+        self.assertEqual(event["context"]["extra"], {"order_id": 7})
+
+    def test_logging_reentered_on_the_same_thread(self):
+        # A signal handler or a __del__ that logs runs between two bytecodes of
+        # whatever the thread was doing, including inside the client's locks.
+        # Tracing logs again on every line of the client and of threading, which
+        # hits each of those points once instead of waiting for a lucky signal.
+        client_file = LogdenHandler.emit.__code__.co_filename
+        for options in ({}, {"batch": 2, "interval": 60}):
+            with self.subTest(options=options):
+                errors = []
+                handler = self.handler(on_error=errors.append, **options)
+                logger = logging.Logger("worker")
+                logger.addHandler(handler)
+                sent = []
+
+                def trace(frame, kind, _arg):
+                    if frame.f_code.co_filename not in (client_file, threading.__file__):
+                        return None
+                    if kind == "line":
+                        sent.append("nested %d" % len(sent))
+                        logger.info(sent[-1])
+                    return trace
+
+                def work():
+                    sys.settrace(trace)
+                    try:
+                        logger.info("outer")
+                        handler.flush()
+                    finally:
+                        sys.settrace(None)
+
+                before = len(self.events())
+                worker = threading.Thread(target=work, daemon=True)
+                worker.start()
+                worker.join(timeout=10)
+                if worker.is_alive():
+                    # The stuck thread keeps every lock it took. Give the cleanup
+                    # and logging.shutdown() a closed handler with a free one, or
+                    # the failure would hang the whole run instead of being shown.
+                    handler._logden_closed = True
+                    handler.createLock()
+                    self.fail("logging deadlocked")
+                handler.close()
+                self.assertGreater(len(sent), 20, "the trace never re-entered")
+                self.assertEqual(errors, [])
+                self.assertEqual(
+                    sorted(self.messages()[before:]), sorted(sent + ["outer"])
+                )
+
+    def test_all_standard_levels(self):
+        handler = self.handler()
+        logger = logging.Logger("worker", logging.DEBUG)
+        logger.addHandler(handler)
+        for level in (
+            logging.DEBUG,
+            logging.INFO,
+            logging.WARNING,
+            logging.ERROR,
+            logging.CRITICAL,
+        ):
+            logger.log(level, "event")
+        self.assertEqual(
+            [e["level"] for e in self.events()],
+            ["debug", "info", "warning", "error", "critical"],
+        )
 
 
 if __name__ == "__main__":

@@ -1,4 +1,4 @@
-// Tests for the Node client: run with `node --test clients/node/`.
+// Tests for the Node client: run with `make test-node-client`.
 //
 // Everything goes through the public surface against a real loopback gateway, so
 // the assertions are about what the gateway would actually receive. #send is a
@@ -271,6 +271,40 @@ test("an event that cannot be serialized at all is dropped alone", async (t) => 
     delivered.map((e) => e.message),
     ["event 0", "event 1", "event 2", "event 4", "event 5", "event 6", "event 7", "event 8", "event 9", "event 10"],
   );
+});
+
+test("a context that throws an unprintable value costs only its own context", async (t) => {
+  const gw = await startGateway();
+  t.after(() => gw.close());
+
+  // Neither converts to a string, so naming the cause in a message throws again —
+  // before the fallback event is posted, which used to lose the event itself.
+  for (const thrown of [Symbol("q"), Object.create(null)]) {
+    const seen = gw.delivered().length;
+    const reported = [];
+    const log = new LoggerClient(gw.url, "tok", "web", { timeout: TIMEOUT, onError: (e) => reported.push(e) });
+    log.buf.push(
+      ...makeEvents(3, (i) =>
+        i === 1
+          ? {
+              toJSON() {
+                throw thrown;
+              },
+            }
+          : { i },
+      ),
+    );
+    await log.flush();
+    const delivered = gw.delivered().slice(seen);
+    assert.deepEqual(
+      delivered.map((e) => e.message),
+      ["event 0", "event 1", "event 2"],
+    );
+    assert.deepEqual(delivered[1].context, { _unserializable: true });
+    assert.equal(reported.length, 1);
+    assert.match(reported[0].message, /replaced an unserializable context/);
+    assert.equal(reported[0].cause, thrown);
+  }
 });
 
 test("an event too big for the body cap is reported by identity, never by payload", async (t) => {
@@ -639,6 +673,39 @@ test("a throwing onError sink cannot take the process down", async (t) => {
   await sleep(50);
 });
 
+test("a rejecting async onError sink cannot take the process down", async (t) => {
+  const gw = await startGateway(() => 500);
+  t.after(() => gw.close());
+
+  // Nothing awaits what a sink returns, so its rejection would be unhandled —
+  // which terminates a Node process by default. Collected explicitly here so the
+  // failure is attributed to this test instead of killing the run.
+  const unhandled = [];
+  const collect = (reason) => unhandled.push(reason);
+  process.on("unhandledRejection", collect);
+  t.after(() => process.off("unhandledRejection", collect));
+
+  let calls = 0;
+  const onError = async () => {
+    calls++;
+    throw new Error("async sink exploded");
+  };
+  const direct = new LoggerClient(gw.url, "tok", "web", { timeout: TIMEOUT, onError });
+  await direct.info("boom");
+
+  const batched = new LoggerClient(gw.url, "tok", "web", {
+    batch: 1,
+    interval: 60000,
+    timeout: TIMEOUT,
+    onError,
+  });
+  t.after(() => clearInterval(batched.timer));
+  await batched.info("boom");
+  await waitFor(() => calls === 2, "both sink calls");
+  await sleep(50);
+  assert.deepEqual(unhandled, []);
+});
+
 test("without an onError sink a background failure still reaches console.error", async (t) => {
   const gw = await startGateway(() => ({ code: 401, body: '{"error":"unauthorized"}', type: "application/json" }));
   t.after(() => gw.close());
@@ -658,4 +725,34 @@ test("without an onError sink a background failure still reaches console.error",
   // without a word anywhere.
   await waitFor(() => seen.length > 0, "the fallback diagnostic");
   assert.match(String(seen[0][0]?.message), /gateway returned 401 \(unauthorized\)/);
+});
+
+test("only 204 confirms delivery and redirects never forward logs", async (t) => {
+  let forwarded = 0;
+  const destination = http.createServer((req, res) => {
+    forwarded++;
+    req.resume();
+    res.writeHead(204).end();
+  });
+  await new Promise((resolve) => destination.listen(0, "127.0.0.1", resolve));
+  t.after(async () => {
+    destination.closeAllConnections();
+    await new Promise((resolve) => destination.close(resolve));
+  });
+  for (const status of [200, 201, 202, 204, 301, 302, 303, 307, 308]) {
+    const gateway = http.createServer((req, res) => {
+      req.resume();
+      res.writeHead(status, { Location: `http://127.0.0.1:${destination.address().port}` }).end();
+    });
+    await new Promise((resolve) => gateway.listen(0, "127.0.0.1", resolve));
+    try {
+      const client = new LoggerClient(`http://127.0.0.1:${gateway.address().port}`, "token", "app");
+      if (status === 204) await client.info("message");
+      else await assert.rejects(client.info("message"), (err) => err.status === status);
+    } finally {
+      gateway.closeAllConnections();
+      await new Promise((resolve) => gateway.close(resolve));
+    }
+  }
+  assert.equal(forwarded, 0);
 });

@@ -75,6 +75,16 @@ function jsonReplacer() {
   };
 }
 
+// Application code can throw anything, and a Symbol or a null-prototype object
+// throws again when interpolated into a message.
+function printable(value) {
+  try {
+    return `${value}`;
+  } catch {
+    return "unprintable error";
+  }
+}
+
 function encode(events) {
   return JSON.stringify(events, jsonReplacer());
 }
@@ -332,10 +342,11 @@ export class LoggerClient {
   // console.error: a bad token would otherwise discard every log the application
   // writes, forever, without a word. The call is wrapped because a sink that
   // throws inside a timer callback is an uncaught exception — the logging client
-  // taking the process down.
+  // taking the process down. An async sink fails the same way by rejecting, and
+  // nobody awaits what it returned, so that rejection is absorbed here too.
   #report(e) {
     try {
-      if (this.onError) this.onError(e);
+      if (this.onError) Promise.resolve(this.onError(e)).catch(() => {});
       else console.error(e);
     } catch {
       // A sink that throws is not worth a second attempt.
@@ -392,13 +403,14 @@ export class LoggerClient {
   // is lost. The key deliberately differs from the gateway's own _invalid_json
   // and _truncated markers so the causes stay distinguishable in ClickHouse.
   async #sendOne(event, cause) {
+    const why = printable(cause);
     let body;
     try {
       body = encode([{ ...event, context: { _unserializable: true } }]);
     } catch {
       // Not even the bare event encodes, so nothing can be salvaged: lose this
       // one event, and no sibling.
-      throw new Error(`logden: dropped an unserializable event: ${cause}`, { cause });
+      throw new Error(`logden: dropped an unserializable event: ${why}`, { cause });
     }
     // Re-check the byte cap: the marker body is smaller than the original, but
     // an event whose MESSAGE alone is over the cap is still over it, and #send's
@@ -408,20 +420,21 @@ export class LoggerClient {
     const bytes = Buffer.byteLength(body, "utf8");
     if (bytes > this.maxBodyBytes) {
       throw new Error(
-        `logden: dropped an oversized event: ${describeEvent(event, bytes)} (context was unserializable: ${cause})`,
+        `logden: dropped an oversized event: ${describeEvent(event, bytes)} (context was unserializable: ${why})`,
         { cause },
       );
     }
     // The event is delivered, so this is not a send failure and must not reject
     // the caller — but dropping a context in silence is what made the old
     // whole-chunk loss invisible.
-    this.#report(new Error(`logden: replaced an unserializable context: ${cause}`, { cause }));
+    this.#report(new Error(`logden: replaced an unserializable context: ${why}`, { cause }));
     await this.#post(body);
   }
 
   async #post(body) {
     const response = await fetch(`${this.endpoint}/logs`, {
       method: "POST",
+      redirect: "manual",
       headers: {
         Authorization: `Bearer ${this.token}`,
         "Content-Type": "application/json",
@@ -429,7 +442,7 @@ export class LoggerClient {
       body,
       signal: AbortSignal.timeout(this.timeout),
     });
-    if (response.ok) return;
+    if (response.status === 204) return;
     const reason = await gatewayReason(response);
     const error = new Error(`logden: gateway returned ${response.status}${reason ? ` (${reason})` : ""}`);
     // The two fields an application can branch on (back off on a 503, alert on a

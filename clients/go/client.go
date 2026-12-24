@@ -103,7 +103,7 @@ var (
 	ErrEventTooLarge = errors.New("logden: event exceeds the request body limit")
 )
 
-// GatewayError is a non-2xx answer from the gateway. Reason carries the
+// GatewayError is an answer other than 204 from the gateway. Reason carries the
 // gateway's own {"error":"<reason>"} body — that is what turns an opaque 400
 // into "all_invalid" — and is empty when the answer was not that shape
 // (a proxy, a captive portal, a wrong URL).
@@ -178,10 +178,12 @@ func WithOnError(fn func(error)) Option {
 
 func New(endpoint, token, project string, opts ...Option) *Client {
 	c := &Client{
-		endpoint:     strings.TrimRight(endpoint, "/"),
-		token:        token,
-		project:      project,
-		http:         &http.Client{Timeout: defaultTimeout},
+		endpoint: strings.TrimRight(endpoint, "/"),
+		token:    token,
+		project:  project,
+		http: &http.Client{Timeout: defaultTimeout, CheckRedirect: func(_ *http.Request, _ []*http.Request) error {
+			return http.ErrUseLastResponse
+		}},
 		maxBatch:     defaultMaxBatch,
 		maxBodyBytes: defaultMaxBodyBytes,
 		maxBuffer:    defaultMaxBuffer,
@@ -223,6 +225,10 @@ func (c *Client) Log(level, message string, fields map[string]any) error {
 		Context:   fields,
 		Timestamp: time.Now().UTC().Format(time.RFC3339Nano),
 	}
+	return c.record(e)
+}
+
+func (c *Client) record(e Event) error {
 	if c.batch > 0 {
 		c.mu.Lock()
 		c.buf = append(c.buf, e)
@@ -359,11 +365,34 @@ func (c *Client) report(err error) {
 
 func defaultOnError(err error) { log.Print(err) }
 
+// encode builds the request body. SetEscapeHTML(false), as in the gateway: the
+// default spells < > & as 6-byte escapes, so a markup- or URL-heavy event would
+// be measured, and dropped, at several times its real size.
+//
+// A panic becomes an error because MarshalJSON on a context value is application
+// code, and in batch mode it runs on the flusher's goroutine, where nothing
+// above could recover it: a logging client must not take the process down.
+func encode(events []Event) (body []byte, err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			body, err = nil, fmt.Errorf("logden: panic while encoding an event: %v", r)
+		}
+	}()
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	enc.SetEscapeHTML(false)
+	if err := enc.Encode(events); err != nil {
+		return nil, err
+	}
+	b := buf.Bytes()
+	return b[:len(b)-1], nil // Encode appends a newline, which would count against the cap
+}
+
 func (c *Client) send(events []Event) error {
 	if len(events) == 0 {
 		return nil
 	}
-	body, err := json.Marshal(events)
+	body, err := encode(events)
 	if err != nil {
 		// Encoding is all-or-nothing, so one context the encoder refuses (a NaN,
 		// a chan, a func) would take every sibling with it — and Flush has
@@ -418,7 +447,7 @@ func (c *Client) oversized(e Event, bodyBytes int) error {
 func (c *Client) sendWithoutContext(e Event, cause error) error {
 	// e is a copy, so the caller's event and its map are left untouched.
 	e.Context = map[string]any{"_unserializable": true}
-	body, err := json.Marshal([]Event{e})
+	body, err := encode([]Event{e})
 	if err != nil {
 		return cause // nothing encodable left; the event is gone
 	}
@@ -447,7 +476,7 @@ func (c *Client) post(body []byte) error {
 		return fmt.Errorf("logden: %w", err)
 	}
 	defer resp.Body.Close()
-	if resp.StatusCode/100 != 2 {
+	if resp.StatusCode != http.StatusNoContent {
 		return &GatewayError{StatusCode: resp.StatusCode, Reason: readReason(resp.Body)}
 	}
 	// Drain the (empty, 204) body so the connection returns to the pool instead

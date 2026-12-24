@@ -50,7 +50,9 @@ interleaving their bytes on one TCP stream.
 import datetime
 import http.client
 import json
+import logging
 import os
+import queue
 import sys
 import threading
 import urllib.parse
@@ -221,25 +223,30 @@ def _encode(events):
     unencodable without its context is dropped. body is None when nothing
     survived — the gateway answers 400 "empty" to an empty array, so the caller
     must not send it.
+
+    Every guard catches Exception, not just the encoder's own ValueError and
+    TypeError: default=str runs the application's __str__, which can raise
+    anything, and a deeply nested context raises RecursionError.
     """
     try:
         return _dumps(events), None
-    except (ValueError, TypeError) as exc:
+    except Exception as exc:  # noqa: BLE001 - returned to the caller
         first_error = exc
-    safe = []
+    encoded = []
     for event in events:
         try:
-            _dumps(event)
-        except (ValueError, TypeError):
+            encoded.append(_dumps(event))
+        except Exception:  # noqa: BLE001 - first_error already carries the cause
             event = dict(event, context=dict(_INVALID_CONTEXT))
             try:
-                _dumps(event)
-            except (ValueError, TypeError):
+                encoded.append(_dumps(event))
+            except Exception:  # noqa: BLE001
                 continue  # unencodable outside the context: this event alone is lost
-        safe.append(event)
-    if not safe:
+    if not encoded:
         return None, first_error
-    return _dumps(safe), first_error
+    # Joined, not encoded again as a list: a second pass would run __str__ once
+    # more and nest one level deeper, so it could fail where each event passed.
+    return b"[" + b",".join(encoded) + b"]", first_error
 
 
 def _gateway_reason(body):
@@ -278,6 +285,30 @@ def _roundtrip(conn, path, data, headers):
     body = resp.read(_MAX_BODY_READ + 1)
     reusable = len(body) <= _MAX_BODY_READ and resp.isclosed() and not resp.will_close
     return resp.status, body[:_MAX_BODY_READ], reusable
+
+
+class _Wake:
+    """The flusher's wake-up call: a threading.Event that is safe to re-enter.
+
+    Event.set() holds a plain lock, so a signal handler or a __del__ that logs
+    while the same thread is inside it would block forever. SimpleQueue.put() is
+    documented as reentrant.
+    """
+
+    def __init__(self):
+        self._tokens = queue.SimpleQueue()
+
+    def set(self):
+        # One pending token is enough. Without the check every event recorded
+        # while the flusher is stuck on a slow gateway would add another.
+        if self._tokens.empty():
+            self._tokens.put(None)
+
+    def wait(self, timeout):
+        try:
+            self._tokens.get(timeout=timeout)
+        except queue.Empty:
+            pass
 
 
 class LoggerClient:
@@ -331,20 +362,22 @@ class LoggerClient:
         self._pid = os.getpid()
         self._buf = []
         self._dropped = 0
-        self._lock = threading.Lock()
+        # Both locks are reentrant because logging can interrupt itself: a signal
+        # handler or a __del__ that logs runs on this very thread, possibly while
+        # it holds them, and a plain Lock would then never be released.
+        self._lock = threading.RLock()
         # A second lock, never the buffer one: holding the lock log() needs
         # across a request is exactly the stall batch mode exists to avoid. It
         # guards only the idle list, never the I/O itself.
-        self._conn_lock = threading.Lock()
+        self._conn_lock = threading.RLock()
         self._idle = []
         self._stop = threading.Event()
-        self._wake = threading.Event()
+        self._wake = _Wake()
         self._thread = None
         if self.batch > 0:
             self._start_flusher()
 
     def log(self, level, message, context=None):
-        self._check_fork()
         event = {
             "project": self.project,
             "level": level,
@@ -355,6 +388,10 @@ class LoggerClient:
         }
         if context:
             event["context"] = context
+        self._record(event)
+
+    def _record(self, event):
+        self._check_fork()
         if self.batch > 0:
             with self._lock:
                 self._buf.append(event)
@@ -415,12 +452,12 @@ class LoggerClient:
         first_error = None
         while sent < pending:
             with self._lock:
-                if not self._buf:
-                    break
-                chunk, self._buf = (
-                    self._buf[: self._max_batch],
-                    self._buf[self._max_batch :],
-                )
+                chunk = self._buf[: self._max_batch]
+                # Shrink the list in place: rebuilding it would lose an event
+                # that re-entrant logging appends between the two slices.
+                del self._buf[: len(chunk)]
+            if not chunk:
+                break
             sent += len(chunk)
             # Keep draining after a failure (the chunk is already out of the
             # buffer either way) and surface the first error at the end.
@@ -503,8 +540,8 @@ class LoggerClient:
         # Deliberately lock-free: the only locks reachable here are the ones the
         # fork may have frozen. A child has a single thread at this point.
         self._pid = pid
-        self._lock = threading.Lock()
-        self._conn_lock = threading.Lock()
+        self._lock = threading.RLock()
+        self._conn_lock = threading.RLock()
         self._buf = []
         self._dropped = 0
         # The inherited sockets are the parent's: two processes writing into one
@@ -518,17 +555,16 @@ class LoggerClient:
         if parent_thread is None or self._stop.is_set():
             return  # not batching, or closed before the fork
         self._stop = threading.Event()
-        self._wake = threading.Event()
+        self._wake = _Wake()
         self._start_flusher()
 
     def _loop(self, interval):
         while not self._stop.is_set():
             # wait(), not sleep(): a full batch sets _wake, so the send starts
-            # at once without the caller ever touching the network. Cleared
-            # before the flush, so an event recorded during the flush wakes the
-            # next round instead of being lost until the interval expires.
+            # at once without the caller ever touching the network. The token is
+            # taken before the flush, so an event recorded during the flush wakes
+            # the next round instead of being lost until the interval expires.
             self._wake.wait(interval)
-            self._wake.clear()
             if self._stop.is_set():
                 return  # close() does the final flush, synchronously
             try:
@@ -603,7 +639,7 @@ class LoggerClient:
             self._put_connection(conn)
         else:
             _close_quietly(conn)
-        if not 200 <= status < 300:
+        if status != 204:
             raise GatewayError(status, _gateway_reason(body))
 
     def _new_connection(self):
@@ -612,10 +648,13 @@ class LoggerClient:
 
     def _take_connection(self):
         with self._conn_lock:
-            if self._idle:
-                # LIFO: the most recently used socket is the least likely to
-                # have been closed for being idle.
+            # LIFO: the most recently used socket is the least likely to have
+            # been closed for being idle. No emptiness check first: re-entrant
+            # logging could take the last one between the check and the pop.
+            try:
                 return self._idle.pop(), True
+            except IndexError:
+                pass
         return self._new_connection(), False
 
     def _put_connection(self, conn):
@@ -630,3 +669,97 @@ class LoggerClient:
             idle, self._idle = self._idle, []
         for conn in idle:
             _close_quietly(conn)
+
+
+_RECORD_FIELDS = frozenset(logging.LogRecord("", 0, "", 0, "", (), None).__dict__) | {
+    "message",
+    "asctime",
+}
+
+
+class LogdenHandler(logging.Handler):
+    """Send stdlib logging records with the existing client's limits and batching.
+
+    `level` is the handler threshold; remaining keyword arguments go to
+    LoggerClient. The default error sink writes to stderr without using logging.
+    Custom error callbacks must not log through this handler.
+    """
+
+    def __init__(self, endpoint, token, project, level=logging.NOTSET, **options):
+        self._logden_closed = False
+        self.client = None
+        super().__init__(level)
+        try:
+            self.client = LoggerClient(endpoint, token, project, **options)
+        except Exception:
+            self._logden_closed = True
+            super().close()
+            raise
+
+    def emit(self, record):
+        if self._logden_closed or self.client is None:
+            return
+        try:
+            if record.levelno >= logging.CRITICAL:
+                level = "critical"
+            elif record.levelno >= logging.ERROR:
+                level = "error"
+            elif record.levelno >= logging.WARNING:
+                level = "warning"
+            elif record.levelno >= logging.INFO:
+                level = "info"
+            else:
+                level = "debug"
+            fields = {
+                "logger": record.name,
+                "module": record.module,
+                "function": record.funcName,
+                "line": record.lineno,
+            }
+            extra = {
+                key: value
+                for key, value in record.__dict__.items()
+                if key not in _RECORD_FIELDS
+            }
+            if extra:
+                fields["extra"] = extra
+            message = self.format(record)
+            if not message.strip():
+                # Legal in logging, but the gateway discards such an event, and
+                # answers 204 if anything else in the batch is valid.
+                message = "(empty message)"
+            self.client._record(
+                {
+                    "project": self.client.project,
+                    "level": level,
+                    "message": message,
+                    "timestamp": datetime.datetime.fromtimestamp(
+                        record.created, datetime.timezone.utc
+                    ).isoformat(),
+                    "context": fields,
+                }
+            )
+        except Exception as exc:
+            self.client._report(exc)
+
+    def flush(self):
+        # logging.shutdown also flushes handlers whose construction failed.
+        if self._logden_closed or self.client is None:
+            return
+        try:
+            self.client.flush()
+        except Exception as exc:
+            self.client._report(exc)
+
+    def close(self):
+        self.acquire()
+        try:
+            if not self._logden_closed and self.client is not None:
+                self._logden_closed = True
+                try:
+                    self.client.close()
+                except Exception as exc:
+                    self.client._report(exc)
+            super().close()
+        finally:
+            self.release()

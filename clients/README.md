@@ -13,6 +13,13 @@ through the error sink described below.
 
 ## What all three do
 
+Only `204 No Content` confirms gateway acceptance. Other responses, including
+`200`, `201` and `202`, are reported as errors with their HTTP status. Configure
+the final gateway URL: clients do not follow redirects by default. A custom Go
+`WithHTTPClient` controls its own redirect policy, so preserve this default unless
+redirection is intentional. These checks prevent a proxy page or redirected GET
+from being mistaken for a delivered batch.
+
 - **Levels.** `debug`, `info`, `notice`, `warning`, `error`, `critical` have
   helpers; they are the gateway's PSR-3 vocabulary (`allowedLevels` in
   `gateway/validate.go`). `alert` and `emergency` are valid levels too and go
@@ -48,8 +55,9 @@ through the error sink described below.
 - **Background failures reach an error sink, and the default is not silence.**
   Without a sink a bad token would make the client discard every log forever
   without a word. The sink is called for a failed background send, a buffer
-  overflow and an oversized event; it is wrapped so that a sink which throws
-  cannot kill the process from the client's own goroutine/thread/timer.
+  overflow and an oversized event; it is wrapped so that a sink which throws —
+  or, in Node, an async sink which rejects — cannot kill the process from the
+  client's own goroutine/thread/timer.
 - **The gateway's reason is surfaced.** A rejected `/logs` answers
   `{"error":"<reason>"}`, which is the difference between "retry later" and "fix
   your project name"; the clients parse it and expose it as a field. Because the
@@ -145,6 +153,40 @@ Options: `WithBatch`, `WithHTTPClient`, `WithLimits`, `WithMaxBuffer`,
   package. Pass `WithOnError(func(error) {})` for silence; `nil` keeps the
   default.
 
+### Standard Go logging (`log/slog`)
+
+```go
+h := logden.NewSlogHandler("http://logs.internal:8080", token, "billing-api",
+    slog.LevelInfo, logden.WithBatch(500, time.Second))
+defer h.Close()
+
+logger := slog.New(h).With("service", "payments")
+logger.WithGroup("request").Error("payment timeout", "order_id", 123)
+// Optional: slog.SetDefault(logger)
+```
+
+Import `log/slog` and `time` alongside the client. `NewSlogHandler` accepts the
+same client options. A nil minimum level means Info; a `*slog.LevelVar` allows
+runtime changes. Records map to debug/info/warning/error, preserving their original
+time. A zero record time is omitted so the gateway assigns its ingest time.
+Attributes become `context`, with nested objects for groups, resolved
+`LogValuer` values and error strings. Empty groups are omitted; duplicate keys use
+the last value because context is a JSON object. Caller-owned mutable values must
+not be changed while they are buffered, just as with the client's `Log` method.
+
+A record with a blank message is sent as `(empty message)`, because the gateway
+discards events without one.
+
+Handlers returned by `WithAttrs`/`WithGroup` share the original delivery queue.
+Call `Close` on the original handler at shutdown, or `Flush` to send pending logs.
+Cancellation of a logging context does not discard the record. Direct-mode sends
+are synchronous; use `WithBatch` to keep network I/O off application goroutines.
+
+The handler's default error sink is an independent stderr logger, safe when this
+handler becomes `slog.Default`. Direct-mode errors are also reported there because
+`slog.Logger` ignores handler return errors. A custom `WithOnError` callback must
+use a separate destination, never log back through the logden handler.
+
 ## Python (`clients/python/logden_client.py`)
 
 ```python
@@ -188,6 +230,37 @@ on_error=None)`.
   connections, so it starts empty rather than inheriting a lock the fork may have
   frozen or a socket the parent is still writing to. Events buffered before the
   fork stay with the parent and are flushed there.
+
+### Standard Python logging
+
+```python
+import logging
+from logden_client import LogdenHandler
+
+handler = LogdenHandler("http://logs.internal:8080", TOKEN, "billing-api",
+                        batch=500, interval=1.0)
+logger = logging.getLogger("billing")
+logger.setLevel(logging.INFO)
+logger.addHandler(handler)
+try:
+    logger.info("payment %s accepted", 123, extra={"order_id": 123})
+finally:
+    logger.removeHandler(handler)
+    handler.close()
+```
+
+The handler accepts the same keyword options as `LoggerClient`, plus a standard
+`logging` threshold through `level`. It preserves `LogRecord.created`, formats
+message arguments, honors `setFormatter`, and includes exception/stack traces in
+the formatted message. Context includes logger/module/function/line metadata;
+custom record attributes are nested under `context.extra`. A blank message is sent
+as `(empty message)`, because the gateway discards events without one.
+
+`flush()` sends pending records; `close()` drains and closes the client and is
+idempotent. Sending, formatting and shutdown errors reach `on_error` instead of
+escaping into application code. The default sink writes directly to stderr;
+custom sinks must not log back through this handler. Use batching to keep network
+I/O off the thread that logs. Standard logging filters and handler levels apply.
 
 ## Node (`clients/node/logden.mjs`)
 
