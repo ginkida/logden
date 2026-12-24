@@ -4,12 +4,44 @@ Format — [Keep a Changelog](https://keepachangelog.com/), versioning — [SemV
 
 ## [Unreleased]
 
+## [0.5.0] — 2026-12-24
+
+**Upgrading an existing installation.** No schema migration, no new or renamed
+environment variable, no changed default, and the `/logs` contract is the same.
+
+1. **Validate your settings with the new version before restarting** (`-check-config`,
+   see README). A number, duration or `LOG_LEVEL` that does not parse used to fall back
+   to its default silently; now the gateway exits 2, which a supervisor turns into a
+   restart loop. Typical cases: `30d` (write `720h`), `256MiB` (write bytes), a duration
+   without a unit, a trailing space or inline comment in `/etc/logden.env`,
+   `LOG_LEVEL=notice`. A corrected value takes effect for the first time, so check that
+   it is the one you want. **Never run `-check-config` with 0.4.0 or older:** those
+   versions ignore the flag and start a second gateway on the live spool.
+2. **An unreadable or empty `*_FILE` secret stops the startup** instead of falling back
+   to the plain variable. Under systemd with `DynamicUser=yes` the service user must be
+   able to read the file.
+3. **Backups need room for one more copy of the table:** about `RETAIN_DAYS + 3` table
+   sizes plus `MIN_FREE_BYTES` in total. Without it `deploy/backup.sh` exits 1 on every
+   run until space is freed; see "Backups are skipped" in RUNBOOK.
+4. **`CLICKHOUSE_URL` must be the final address.** A URL that relied on a 307/308
+   redirect worked before; now every batch goes to the spool and `/readyz` answers 503.
+   `-check-config` does not contact ClickHouse and cannot detect this, so check `/readyz`
+   after the restart. A bare IPv6 address needs brackets: `http://[::1]:8123`.
+5. **`CLICKHOUSE_DB` and `CLICKHOUSE_TABLE` must be plain identifiers.** A name that
+   needs quoting, such as `my-logs`, has to be renamed in ClickHouse.
+6. **Upgrading a bundled client or a copied PHP/curl example:** any answer other than
+   `204` is now an error, and Go and Node no longer follow redirects. Point them at the
+   final gateway URL; test doubles that answer 200 must answer 204.
+7. Unknown command-line arguments now exit 2: check custom units and compose `command:`.
+8. Optional: reload `deploy/alerts.yml` for the new `LogdenSpoolTooOld` alert.
+
 ### Added
 - Python `LogdenHandler` integrates standard `logging` with client batching and
   limits, preserving record time, formatted messages, exceptions and extra fields.
   Delivery/formatting failures use the independent error sink, and closing the
   handler drains its client. Logging from a signal handler or `__del__` that
-  interrupts the handler on the same thread does not deadlock.
+  interrupts the handler on the same thread does not deadlock, and a flush made there
+  neither repeats nor loses events.
 - Go `NewSlogHandler` integrates `log/slog` with the existing client delivery
   pipeline, including batching, level filtering, groups, resolved attributes and
   original record timestamps. Its independent default stderr sink avoids feedback
@@ -64,6 +96,8 @@ Format — [Keep a Changelog](https://keepachangelog.com/), versioning — [SemV
 - Python client: a context value whose `__str__` raises, or a context nested too
   deeply, costs only that event's `context`. Previously any exception other than
   `ValueError`/`TypeError` discarded the whole chunk of up to 1000 events.
+- Python client: a non-positive `interval` means the default of 1 s, as in Go. Zero
+  used to keep a CPU core busy.
 - Node client: a rejection from an async `onError` sink is absorbed instead of
   becoming an unhandled rejection, which terminates the process by default. A
   context whose `toJSON` throws a value that cannot be printed no longer costs the
@@ -82,7 +116,8 @@ Format — [Keep a Changelog](https://keepachangelog.com/), versioning — [SemV
   payload formats, unexpected statuses and transport failures.
 - Spool replay streams files instead of allocating each complete file in memory.
   Record counting also uses bounded buffers, ignores blank lines and handles a
-  trailing newline correctly. Shutdown can interrupt the counting pass.
+  trailing newline correctly. Shutdown can interrupt the counting pass. Symbolic
+  links and other non-regular files in the spool directory are skipped and logged.
 - Backup rotation runs only after a successful replacement backup, preserving
   existing archives when capacity checks or BACKUP fail. The new archive is
   excluded from rotation. **Check your disk before upgrading:** the job now needs

@@ -148,7 +148,7 @@ docker compose up -d --build
 
 Without building from source — use the prebuilt image from ghcr (published on release tag `v*`):
 ```bash
-# in .env: GATEWAY_IMAGE=ghcr.io/ginkida/logden:0.4.0
+# in .env: GATEWAY_IMAGE=ghcr.io/ginkida/logden:0.5.0
 docker compose pull gateway && docker compose up -d
 ```
 
@@ -306,13 +306,13 @@ Validate configuration before restarting the gateway:
 > **Never run this with a 0.4.0 or older image or binary.** Those releases ignore
 > the flag and start a second gateway on the live spool, which can duplicate or
 > lose spooled batches. Build the new version first, as below; a prebuilt
-> `GATEWAY_IMAGE` works only if its release is newer than 0.4.0. If the command
+> `GATEWAY_IMAGE` works only if its release is 0.5.0 or newer. If the command
 > does not exit at once, stop it.
 
 ```bash
 # Compose, GATEWAY_IMAGE unset: build from the checkout; no dependency is started.
 docker compose build gateway && docker compose run --rm --no-deps gateway -check-config
-# Compose, GATEWAY_IMAGE set to a release newer than 0.4.0:
+# Compose, GATEWAY_IMAGE set to release 0.5.0 or newer:
 docker compose pull gateway && docker compose run --rm --no-deps gateway -check-config
 # Bare metal: with the intended gateway environment already exported:
 make build && ./gateway/logden -check-config

@@ -14,7 +14,7 @@ After editing `.env`, build and validate the candidate gateway image with:
 docker compose build gateway && docker compose run --rm --no-deps gateway -check-config
 ```
 
-With a prebuilt image newer than 0.4.0, set `GATEWAY_IMAGE` and replace the build
+With a prebuilt image, 0.5.0 or newer, set `GATEWAY_IMAGE` and replace the build
 with `docker compose pull gateway`. Never build while `GATEWAY_IMAGE` is set: the
 release tag would then point to your local build.
 

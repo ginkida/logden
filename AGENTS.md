@@ -42,11 +42,11 @@ docker compose up -d --build
 ```
 
 or use the prebuilt image (no Go toolchain, no build; check
-<https://github.com/ginkida/logden/releases> for the latest tag — `0.4.0` below
+<https://github.com/ginkida/logden/releases> for the latest tag — `0.5.0` below
 is an example):
 
 ```bash
-sed -i.bak "s|^GATEWAY_IMAGE=.*|GATEWAY_IMAGE=ghcr.io/ginkida/logden:0.4.0|" .env && rm -f .env.bak
+sed -i.bak "s|^GATEWAY_IMAGE=.*|GATEWAY_IMAGE=ghcr.io/ginkida/logden:0.5.0|" .env && rm -f .env.bak
 docker compose pull gateway && docker compose up -d
 ```
 
